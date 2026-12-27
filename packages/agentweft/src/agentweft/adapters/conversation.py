@@ -1,32 +1,34 @@
 """用 Deep Agents 编写可恢复的多轮对话 Agent，例如编程 Agent。
 
-与 `adapters.deepagents` 的区别：那里的自主节点只能使用声明过的工具，中途崩溃时整个节点重跑；
-这里由业务代码直接调用 `create_deep_agent`，自行决定工具、执行环境与审批，每一步都写入检查点。
+与 `adapters.deepagents` 的区别：那里的自主节点给出一个结构化结果，中途崩溃时整个节点重跑；
+这里由业务代码直接创建 Agent，自行决定工具、执行环境与审批，每一步都写入检查点。
 """
 
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import UUID
 
-from deepagents.middleware.summarization import SUMMARIZATION_EVENT_KEY
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage
-from langgraph.graph.state import CompiledStateGraph
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
-from agentweft.adapters.langgraph import earlier_state, run_graph, scope_of
+from agentweft.adapters.langgraph import run_graph, scope_of
+from agentweft.adapters.resuming import AnyGraph
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase, Run
 
 
 async def converse(
     run: Run,
-    agent: CompiledStateGraph[Any, Any, Any, Any],
-    request: str,
+    agent: AnyGraph,
+    request: str | HumanMessage,
     *,
     continues: UUID | None = None,
     max_steps: int = 400,
+    state: Mapping[str, Any] | None = None,
+    **running: Any,
 ) -> Mapping[str, Any]:
     """执行一轮对话。中途崩溃或等待用户之后，从最近的检查点继续。
 
@@ -35,48 +37,58 @@ async def converse(
 
     Args:
         run: 运行接口，必须是长任务。
-        agent: 为本轮创建的 Agent。调用 `create_deep_agent` 时传入 `context_schema=FlowContext`
-            与 `checkpointer=checkpoints(run)`。
-        request: 用户本轮的要求。
-        continues: 接着哪个任务继续；None 表示新对话。
+        agent: 为本轮创建的 Agent，创建时传入 `checkpointer=checkpoints(run)`。
+        request: 用户本轮的要求；带有图片等内容时传入 `HumanMessage`。
+        continues: 接着哪个任务继续，保留它的全部状态；None 表示新对话。
         max_steps: 单次执行最多经过的步数。模型调用、一组工具调用与部分中间件各算一步。
+        state: 随要求一起写入的其他状态，由 Agent 的中间件定义。
+        running: 传给 `run_graph` 的其他参数，例如 `context` 与 `on_stream`。
 
     Returns:
-        最终状态，`messages` 是包含本轮在内的全部消息。
+        最终状态，`messages` 是包含本轮在内的全部消息，用 `this_turn` 取出本轮的部分。
 
     Raises:
         AgentWeftError: 执行失败，或内容压缩后仍超出模型的上下文长度。
     """
-    history: list[AnyMessage] = []
-    if continues:
-        history = _visible_messages(await earlier_state(run, agent, continues))
-    state = {"messages": [*history, HumanMessage(request)]}
+    message = HumanMessage(request) if isinstance(request, str) else request
+    message = message.model_copy(update={"id": turn_id(run)})
+    entry = {**(state or {}), "messages": [message]}
     try:
-        return await run_graph(run, agent, state, max_steps=max_steps)
+        values: Mapping[str, Any] = await run_graph(
+            run, agent, entry, max_steps=max_steps, continues=continues, **running
+        )
     except ContextOverflowError as error:
         raise AgentWeftError(
             ErrorCode.INVALID_INPUT, "内容超出模型的上下文长度，请缩短要求", phase=Phase.ADMISSION
         ) from error
+    return values
 
 
-def _visible_messages(state: Mapping[str, Any]) -> list[AnyMessage]:
-    """取得模型当时能看到的消息。历史被压缩过时，由摘要与其后的消息组成。
+def this_turn(run: Run, state: Mapping[str, Any]) -> list[AnyMessage]:
+    """取出本轮的消息。
 
     Args:
-        state: 之前任务的状态。
+        run: 运行接口。
+        state: `converse` 的返回值。
 
     Returns:
-        消息列表。
+        从用户本轮的要求开始的消息。
     """
-    messages: list[AnyMessage] = state.get("messages", [])
-    event = state.get(SUMMARIZATION_EVENT_KEY)
-    if not event:
-        return messages
-    kept_from = event["cutoff_index"]
-    for index, message in enumerate(messages):
-        if message.id and message.id == event.get("cutoff_message_id"):
-            kept_from = index
-    return [event["summary_message"], *messages[kept_from:]]
+    messages: list[AnyMessage] = state["messages"]
+    start = next(index for index, item in enumerate(messages) if item.id == turn_id(run))
+    return messages[start:]
+
+
+def turn_id(run: Run) -> str:
+    """生成用户本轮要求的消息编号，据此区分本轮与之前的消息。
+
+    Args:
+        run: 运行接口。
+
+    Returns:
+        消息编号。
+    """
+    return f"turn-{run.run_id}"
 
 
 class KernelTools(AgentMiddleware[Any, Any, Any]):
@@ -99,7 +111,7 @@ class KernelTools(AgentMiddleware[Any, Any, Any]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        """执行一次工具调用。
+        """执行一次工具调用。工具内部停下等待用户时不计入，恢复后重新执行才计入。
 
         Args:
             request: 工具调用。
@@ -107,7 +119,15 @@ class KernelTools(AgentMiddleware[Any, Any, Any]):
 
         Returns:
             工具结果。
+
+        Raises:
+            GraphBubbleUp: 工具内部停下等待用户。
         """
         scope = scope_of(self.run)
         with scope.services.tools.observed(scope.caller, request.tool_call["name"]):
-            return await handler(request)
+            try:
+                return await handler(request)
+            except GraphBubbleUp as waiting:
+                pause = waiting
+        scope.caller.meter.return_call()
+        raise pause

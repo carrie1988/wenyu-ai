@@ -16,7 +16,7 @@
 
 ## 准备
 
-需要 [uv](https://docs.astral.sh/uv/) 和 [just](https://just.systems/)。Python 3.13 和 PostgreSQL 16 都由 uv 安装，不需要 Docker。
+需要 [uv](https://docs.astral.sh/uv/) 和 [just](https://just.systems/)。Python 3.14 和 PostgreSQL 16 都由 uv 安装，不需要 Docker。
 
 ```bash
 just setup    # 安装开发环境
@@ -84,11 +84,10 @@ $SIM http://sim/_sim/records
 | [packages/agentweft](packages/agentweft/src/agentweft) | 框架，含数据库迁移脚本 |
 | [packages/evaluation](packages/evaluation/src/agentweft_eval) | 评测包，只装在评测环境 |
 | [examples/notices](examples/notices) | 公告示例：短请求、长任务、Agent、审批写入、评测 |
-| [examples/coding](examples/coding) | 编程 Agent 示例 |
+| [examples/coding](examples/coding) | 编程 Agent 示例，引擎是 dcode |
 | [simulators](simulators/src/downstream_sim) | 下游模拟器，支持故障注入 |
 | [tests](tests) | 测试 |
 | [tools](tools) | 本地环境、合入门禁、变异检查 |
-| [workers/coding](workers/coding) | dcode 的独立环境。编程示例已改为直接使用 Deep Agents，不再依赖它 |
 | [docs](docs) | 设计文档、实验记录与参考资料 |
 
 部分源码由 Harnessix 改造而来，来源与许可见 [PROVENANCE.md](PROVENANCE.md)。

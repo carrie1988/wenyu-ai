@@ -10,6 +10,15 @@ max_running = 4
 root = "~/agentweft-workspaces/{user}"
 context_tokens = 128000
 
+# MCP 工具服务，connection 与 dcode 的 .mcp.json 中每个服务的格式相同。
+# [instances.config.settings.mcp.docs]
+# connection = { type = "http", url = "https://内网地址/mcp", headers = { Authorization = "Bearer ${DOCS_TOKEN}" } }
+# trusted_tools = ["search"]
+
+# 传给 dcode 的 create_cli_agent 的其他参数。
+# [instances.config.settings.dcode]
+# enable_interpreter = false
+
 [instances.config.models.coder]
 client = "primary"
 model = "sim-coder"

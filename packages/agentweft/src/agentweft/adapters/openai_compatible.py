@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import Any, Literal
 
 import httpx2
+from langchain_core.exceptions import ContextOverflowError
 from openai import (
     APIConnectionError,
     APIError,
@@ -17,7 +18,7 @@ from openai import (
 from openai.lib.streaming.chat import ChatCompletionStreamState
 from openai.types.chat import ChatCompletion
 
-from agentweft.adapters.http import status_error, transport_error
+from agentweft.adapters.http import overflow_error, status_error, transport_error
 from agentweft.contracts import (
     AgentWeftError,
     ErrorCode,
@@ -28,6 +29,8 @@ from agentweft.contracts import (
 )
 from agentweft.kernel.telemetry import current_trace_parent
 
+# 服务用来表示内容过长的错误码。
+_OVERFLOW = "context_length_exceeded"
 # 结构化输出的实现方式：由服务约束格式，或只在提示词中说明。
 type StructuredMode = Literal["json_schema", "json_object", "prompt"]
 
@@ -148,14 +151,23 @@ def _reply(completion: ChatCompletion) -> ModelReply:
     Returns:
         框架的回复；服务没有报告用量时为 None。
     """
-    message, usage = completion.choices[0].message, completion.usage
+    choice, usage = completion.choices[0], completion.usage
+    message = choice.message
     calls = tuple(
         ToolCallRequest(item.id, item.function.name, item.function.arguments)
         for item in message.tool_calls or ()
         if item.type != "custom"
     )
-    counted = (usage.prompt_tokens, usage.completion_tokens) if usage else (None, None)
-    return ModelReply(message.content or "", calls, *counted)
+    # 推理内容不在 OpenAI 的协议中，各家服务使用同一个附加字段。
+    reasoning = getattr(message, "reasoning_content", None) or ""
+    return ModelReply(
+        message.content or "",
+        calls,
+        usage.prompt_tokens if usage else None,
+        usage.completion_tokens if usage else None,
+        finish_reason=choice.finish_reason,
+        reasoning=reasoning,
+    )
 
 
 @contextmanager
@@ -171,6 +183,8 @@ def _translated() -> Iterator[None]:
     try:
         yield
     except APIStatusError as error:
+        if error.code == _OVERFLOW:
+            raise overflow_error() from ContextOverflowError(_OVERFLOW)
         raise status_error(error.status_code, error.response.headers.get("retry-after")) from error
     except (APITimeoutError, httpx2.TimeoutException) as error:
         raise transport_error(error, timed_out=True) from error

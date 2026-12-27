@@ -244,6 +244,6 @@ class HttpTarget:
             return _read_reply(reply)
         try:
             output, usage = self.decode(reply.json())
-        except (ValueError, LookupError, TypeError):
+        except ValueError, LookupError, TypeError:
             return Response("system_error", Answer(error={"code": "invalid_response"}))
         return Response("completed", Answer(output=output), usage)

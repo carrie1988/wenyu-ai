@@ -40,7 +40,7 @@
 | `src/harnessix/product_actions/command_rules.py` | [command_rules.py](examples/coding/command_rules.py) | 只保留按前缀匹配与记住规则 |
 | `src/harnessix/product_ui/verification.py`、`read_only_commands.py` | [verification.py](examples/coding/verification.py) | 合并；证据取自实际执行记录 |
 
-其余行为（多文件原子修改、防过期修改、撤销、完成证据、审批）按同样的要求在 AgentWeft 与 Deep Agents 上重新实现，没有搬运源码。
+其余行为（多文件原子修改、防过期修改、撤销、完成证据、审批）按同样的要求在 AgentWeft 与 dcode 上重新实现，没有搬运源码。
 
 ## 没有复用的部分
 
@@ -57,6 +57,7 @@
 | 项目 | 使用方式 |
 |---|---|
 | openevals | 作为依赖使用 |
+| deepagents-code 0.2.30（dcode，MIT） | 作为依赖使用，是编程 Agent 的引擎。没有复制源码；执行环境与模型通过替换它模块中的几个名称接入，见 [dcode_hosting.py](packages/agentweft/src/agentweft/adapters/dcode_hosting.py) |
 | deepagents 仓库中的评测（提交 `7c12a665f828902543de7ef9ee2bbc26dc5398f0`，MIT）、agentevals 0.0.9（MIT） | 只参考设计，没有复制源码 |
 
 ## 增补规则

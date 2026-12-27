@@ -1,18 +1,22 @@
 """编程 Agent：在完整的框架进程中执行，模型回复预先写好。不检验沙箱的拦截效果。"""
 
 import asyncio
+import json
 import sys
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
+from pydantic import JsonValue
 
 from agentweft.contracts import AgentWeftError, ErrorCode, ModelReply, ModelRequest, Phase
 from agentweft.testing import call_tool
 from tests.coding import (
     Coding,
     CodingStack,
+    actions,
     creation,
     edit,
     replacement,
@@ -121,7 +125,7 @@ def test_edit_is_refused_when_file_changed_during_approval(tmp_path: Path, dsn: 
             run_id = await stack.start(approvals="ask")
             [wait] = await stack.pending(run_id)
             (coding.workspace / "main.py").write_text("LIMIT = 1\nOTHER = 9\n")
-            await stack.answer(run_id, wait, type="approve")
+            await stack.approve(run_id, wait)
             output = await stack.finish(run_id)
         assert "等待审批期间被修改过" in coding.results()[0]["content"]
         assert (coding.workspace / "main.py").read_text() == "LIMIT = 1\nOTHER = 9\n"
@@ -131,8 +135,8 @@ def test_edit_is_refused_when_file_changed_during_approval(tmp_path: Path, dsn: 
     asyncio.run(scenario())
 
 
-def test_parallel_commands_are_approved_separately(tmp_path: Path, dsn: Dsn) -> None:
-    """同时提出的命令逐条审批，可以修改其中一条；每条只执行一次。"""
+def test_parallel_commands_are_decided_together(tmp_path: Path, dsn: Dsn) -> None:
+    """同时提出的命令一起展示、逐项决定，被拒绝的不执行，也不计入报告。"""
     coding = Coding(
         tmp_path,
         together(
@@ -143,18 +147,22 @@ def test_parallel_commands_are_approved_separately(tmp_path: Path, dsn: Dsn) -> 
     )
 
     async def scenario() -> None:
-        """批准一条，修改另一条。"""
+        """批准一条，拒绝另一条。"""
         async with coding.stack(dsn) as stack:
             run_id = await stack.start(approvals="edits")
-            waits = await stack.pending(run_id)
-            commands = {item["detail"]["request"]["args"]["command"]: item for item in waits}
-            await stack.answer(run_id, commands["echo first >> log"], type="approve")
-            edited = {"name": "execute", "args": {"command": "echo changed >> log"}}
-            await stack.answer(
-                run_id, commands["echo second >> log"], type="edit", edited_action=edited
-            )
-            await stack.finish(run_id)
-        assert sorted((coding.workspace / "log").read_text().split()) == ["changed", "first"]
+            [wait] = await stack.pending(run_id)
+            assert [item["args"]["command"] for item in actions(wait)] == [
+                "echo first >> log",
+                "echo second >> log",
+            ]
+            incomplete = await stack.answer(run_id, wait, decisions=[{"type": "approve"}])
+            assert incomplete.status_code == 422
+            choices = [{"type": "approve"}, {"type": "reject", "message": "不需要"}]
+            await stack.answer(run_id, wait, decisions=choices)
+            output = await stack.finish(run_id)
+        assert (coding.workspace / "log").read_text() == "first\n"
+        assert [item["command"] for item in output["commands"]] == ["echo first >> log"]
+        assert "不需要" in str(coding.results())
 
     asyncio.run(scenario())
 
@@ -164,7 +172,7 @@ def test_host_commands_and_questions_always_need_the_user(tmp_path: Path, dsn: D
     coding = Coding(
         tmp_path,
         call_tool("run_on_host", command="echo host > host.txt; exit 3", reason="演示"),
-        call_tool("ask_user", question="用哪个端口？", options=["80", "8080"]),
+        call_tool("ask_user", questions=[{"question": "用哪个端口？", "type": "text"}]),
         "知道了",
     )
 
@@ -174,13 +182,13 @@ def test_host_commands_and_questions_always_need_the_user(tmp_path: Path, dsn: D
             run_id = await stack.start(approvals="auto")
             [wait] = await stack.pending(run_id)
             assert not (coding.workspace / "host.txt").exists()
-            await stack.answer(run_id, wait, type="approve")
+            await stack.approve(run_id, wait)
             [wait] = await stack.pending(run_id, "ask_user")
-            await stack.answer(run_id, wait, type="respond", message="8080")
+            await stack.answer(run_id, wait, answers=["8080"])
             output = await stack.finish(run_id)
         assert output["commands"][0]["exit_code"] == 3
         assert output["commands"][0]["sandboxed"] is False
-        assert coding.results()[-1]["content"] == "8080"
+        assert "8080" in coding.results()[-1]["content"]
 
     asyncio.run(scenario())
 
@@ -332,7 +340,7 @@ def test_project_instructions_and_skills_reach_the_model(tmp_path: Path, dsn: Ds
             await stack.finish(await stack.start(directory="service"))
         prompt = str(coding.model.requests[0].messages[0]["content"])
         assert prompt.index("外层说明") < prompt.index("内层说明")
-        assert "发布流程" in prompt
+        assert "发布流程" in prompt and f"今天是 {date.today()}" in prompt
         assert "不应出现" not in prompt
         assert "正文在此" not in prompt
 
@@ -341,16 +349,16 @@ def test_project_instructions_and_skills_reach_the_model(tmp_path: Path, dsn: Ds
 
 def test_long_history_is_compacted_and_continued(tmp_path: Path, dsn: Dsn) -> None:
     """历史接近上下文长度时自动压缩；下一轮从摘要继续，不再携带全部历史。"""
-    coding = Coding(tmp_path, "收到", "这是摘要", "继续完成", context_tokens=20_000)
+    coding = Coding(tmp_path, "收到", "这是摘要", "继续完成", context_tokens=28_000)
 
     async def scenario() -> None:
         """连续三轮。"""
         async with coding.stack(dsn) as stack:
-            first = await stack.start("甲" * 40_000)
+            first = await stack.start("甲" * 48_000)
             await stack.finish(first)
-            second = await stack.start("乙" * 40_000, continues=first)
+            second = await stack.start("乙" * 48_000, continues=first)
             assert (await stack.finish(second))["reply"] == "继续完成"
-            oversized = await stack.start("丙" * 90_000)
+            oversized = await stack.start("丙" * 100_000)
             run = await stack.stack.wait("alice", oversized, "failed")
             assert run["error"]["code"] == "invalid_input"
             coding.model.steps.append("好的")
@@ -364,8 +372,8 @@ def test_long_history_is_compacted_and_continued(tmp_path: Path, dsn: Dsn) -> No
 
 # 一个只有加法工具的 MCP 服务。
 MCP_SERVER = """
-from mcp.server.fastmcp import FastMCP
-server = FastMCP("math")
+from mcp.server.mcpserver import MCPServer
+server = MCPServer("math")
 @server.tool()
 def add(a: int, b: int) -> int:
     return a + b
@@ -378,7 +386,8 @@ def test_mcp_tools_need_approval_unless_trusted(tmp_path: Path, dsn: Dsn, truste
     """MCP 工具默认需要审批；运维列为可信后直接执行。"""
     script = tmp_path / "server.py"
     script.write_text(MCP_SERVER)
-    server = {"command": [sys.executable, str(script)], "trusted_tools": ["add"] * trusted}
+    connection = {"command": sys.executable, "args": [str(script)]}
+    server = {"connection": connection, "trusted_tools": ["add"] * trusted}
     coding = Coding(tmp_path, call_tool("math_add", a=2, b=3), "是 5", mcp={"math": server})
 
     async def scenario() -> None:
@@ -386,9 +395,141 @@ def test_mcp_tools_need_approval_unless_trusted(tmp_path: Path, dsn: Dsn, truste
         async with coding.stack(dsn) as stack:
             run_id = await stack.start()
             if not trusted:
-                [wait] = await stack.pending(run_id)
-                await stack.answer(run_id, wait, type="approve")
+                [wait] = await stack.pending(run_id, "math_add")
+                await stack.approve(run_id, wait)
             await stack.finish(run_id)
         assert "5" in str(coding.results()[0]["content"])
+
+    asyncio.run(scenario())
+
+
+def test_delegated_work_is_confined_supervised_and_reported(tmp_path: Path, dsn: Dsn) -> None:
+    """子 Agent 的修改与命令同样要审批，计入预算与完成证据；恢复后不重复执行，通知的编号不变。"""
+    coding = Coding(
+        tmp_path,
+        call_tool("task", description="改成 2 并检查", subagent_type="general-purpose"),
+        edit("main.py", "LIMIT = 1", "LIMIT = 2"),
+        call_tool("execute", command="echo run >> log && test -f main.py"),
+        "子 Agent 完成",
+        "全部完成",
+    )
+
+    async def scenario() -> None:
+        """依次批准委派、修改与命令。"""
+        async with coding.stack(dsn) as stack:
+            run_id = await stack.start(approvals="ask")
+            for tool in ("task", "edit_files", "execute"):
+                [wait] = await stack.pending(run_id, tool)
+                await stack.approve(run_id, wait)
+            output = await stack.finish(run_id)
+            usage = (await stack.stack.wait("alice", run_id, "succeeded"))["usage"]
+            async with stack.stack.client("alice") as client:
+                events = (await client.get(f"/v1/runs/{run_id}/events")).text
+        lines = [json.loads(line[6:]) for line in events.splitlines() if line.startswith("data:")]
+        begun = [item["call"] for item in lines if item.get("stage") == "started"]
+        assert len(begun) > len(set(begun)) == 3
+        assert output["reply"] == "全部完成"
+        assert output["verification"]["status"] == "passed"
+        assert (coding.workspace / "log").read_text() == "run\n"
+        # 等待审批时不重复计数：一次委派、一次修改、一条命令。
+        assert usage["tool_calls"] == 3
+
+    asyncio.run(scenario())
+
+
+def test_risky_actions_are_reviewed_by_a_classifier(tmp_path: Path, dsn: Dsn) -> None:
+    """审查方式下由模型决定放行或拦下，用户不需要参与；沙箱外的命令仍然交给用户。"""
+
+    def judged(decision: str) -> ModelReply:
+        """生成审查结果。
+
+        Args:
+            decision: allow 或 deny。
+
+        Returns:
+            模型回复。
+        """
+        verdict: dict[str, JsonValue] = {
+            "action_index": 0,
+            "decision": decision,
+            "category": "other_policy",
+            "reason": "删除范围过大",
+        }
+        return call_tool("_ClassifierBatch", decisions=[verdict])
+
+    coding = Coding(
+        tmp_path,
+        call_tool("execute", command="touch kept"),
+        judged("allow"),
+        call_tool("execute", command="rm -rf ."),
+        judged("deny"),
+        call_tool("run_on_host", command="touch host", reason="演示"),
+        "完成",
+    )
+
+    async def scenario() -> None:
+        """只在沙箱外的命令处参与。"""
+        async with coding.stack(dsn) as stack:
+            run_id = await stack.start(approvals="review")
+            [wait] = await stack.pending(run_id, "run_on_host")
+            await stack.approve(run_id, wait)
+            output = await stack.finish(run_id)
+        assert [item["command"] for item in output["commands"]] == ["touch kept", "touch host"]
+        assert (coding.workspace / "main.py").exists()
+        assert "删除范围过大" in str(coding.results())
+
+    asyncio.run(scenario())
+
+
+def test_rubric_sends_unfinished_work_back(tmp_path: Path, dsn: Dsn) -> None:
+    """给出完成标准时，评审发现没有达到，Agent 得知原因并继续，直到通过。"""
+
+    def graded(passed: bool) -> ModelReply:
+        """生成评审结果。
+
+        Args:
+            passed: 是否达到标准。
+
+        Returns:
+            模型回复。
+        """
+        criterion: dict[str, JsonValue] = {"name": "上限为 2", "passed": passed}
+        if not passed:
+            criterion["gap"] = "上限还是 1"
+        result = "satisfied" if passed else "needs_revision"
+        return call_tool("GraderResponse", result=result, explanation="评审", criteria=[criterion])
+
+    coding = Coding(
+        tmp_path,
+        "已经完成",
+        graded(False),
+        edit("main.py", "LIMIT = 1", "LIMIT = 2"),
+        "这次改好了",
+        graded(True),
+    )
+
+    async def scenario() -> None:
+        """执行一轮带完成标准的任务。"""
+        async with coding.stack(dsn) as stack:
+            output = await stack.finish(await stack.start(rubric="上限为 2"))
+        assert output["reply"] == "这次改好了"
+        assert output["grade"] == {"result": "satisfied", "explanation": "评审", "gaps": []}
+        assert (coding.workspace / "main.py").read_text() == "LIMIT = 2\n"
+
+    asyncio.run(scenario())
+
+
+def test_settings_reach_dcode(tmp_path: Path, dsn: Dsn) -> None:
+    """运维可以在实例中调整 dcode 的任何参数，例如关闭子 Agent 之外的提问与解释器。"""
+    coding = Coding(tmp_path, "完成", dcode={"enable_ask_user": False, "enable_interpreter": False})
+
+    async def scenario() -> None:
+        """执行一轮任务。"""
+        async with coding.stack(dsn) as stack:
+            await stack.finish(await stack.start())
+        tools: Any = coding.model.requests[0].tools
+        names = {item["function"]["name"] for item in tools}
+        assert not names & {"ask_user", "js_eval"}
+        assert names >= {"task", "execute", "write_file", "edit_file", "edit_files", "write_todos"}
 
     asyncio.run(scenario())

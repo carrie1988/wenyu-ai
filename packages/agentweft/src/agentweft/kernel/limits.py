@@ -108,6 +108,10 @@ class Meter:
             raise _exhausted("工具调用次数")
         self.tool_calls += 1
 
+    def return_call(self) -> None:
+        """撤回一次记录。调用停下等待用户时使用，恢复后会重新执行并记录。"""
+        self.tool_calls -= 1
+
     def require_tokens(self) -> None:
         """在调用模型前确认仍有令牌预算。
 

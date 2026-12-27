@@ -2,7 +2,7 @@
 
 import json
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,9 +11,12 @@ from examples.coding.client import RunClient, ServiceError
 from examples.coding.command_rules import allowed, rule_for
 from examples.coding.display import Display
 
+# 审批方式，含义见 README。
+APPROVALS = ("ask", "edits", "auto", "review")
 # 对话中可以使用的命令。
-_HELP = """/new 开始新的对话    /undo 撤销上一轮的修改    /approvals ask|edits|auto 调整审批方式
-/quit 退出    行尾加反斜杠可以继续输入下一行    执行中按 Ctrl-C 打断，然后输入新的要求"""
+_HELP = f"""/new 开始新的对话    /undo 撤销上一轮的修改    /quit 退出
+/approvals {"|".join(APPROVALS)} 调整审批方式
+行尾加反斜杠可以继续输入下一行    执行中按 Ctrl-C 打断，然后输入新的要求"""
 
 
 @dataclass(slots=True)
@@ -31,7 +34,7 @@ class Memory:
     rules: list[list[str]] = field(default_factory=list)
 
     @classmethod
-    def load(cls, file: Path) -> "Memory":
+    def load(cls, file: Path) -> Memory:
         """读取保存的内容。
 
         Args:
@@ -52,7 +55,7 @@ class Memory:
 
 @dataclass(slots=True)
 class Approver:
-    """请用户处理审批与问题。
+    """请用户处理任务的等待项。请求与回答的格式由 dcode 与 LangChain 规定。
 
     Attributes:
         display: 终端输出。
@@ -64,29 +67,45 @@ class Approver:
     memory: Memory
     read: Callable[[str], str]
 
-    def decide(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """请用户处理一项审批或问题。
+    def decide(self, request: Mapping[str, Any]) -> Any:
+        """请用户处理一个等待项。
 
         Args:
-            request: 工具名、参数与说明。
+            request: 审批、提问或其他中断的内容。
 
         Returns:
-            决定，格式由审批中间件规定。
+            回答。
         """
-        name, arguments = request["name"], request["args"]
-        if name == "ask_user":
-            self.display.note(f"\n{arguments['question']}")
-            for option in arguments.get("options", []):
-                self.display.note(f"  - {option}")
-            return {"type": "respond", "message": self.read("回答> ")}
-        command = arguments.get("command", "")
+        match request:
+            case {"action_requests": actions}:
+                return {"decisions": [self._review(item, editable=False) for item in actions]}
+            case {"type": "tool_approval"}:
+                return self._review(request, editable="command" in request["args"])
+            case {"type": "ask_user", "questions": questions}:
+                return {"answers": [self._ask(item) for item in questions]}
+            case {"type": "skill_trust", "skill": name, "directory": directory}:
+                self.display.note(f"\nSkill {name} 位于 {directory}")
+                return {"approved": self.read("y 信任这个目录  其他 拒绝> ").strip().lower() == "y"}
+        return self._reply(request)
+
+    def _review(self, action: Mapping[str, Any], *, editable: bool) -> dict[str, Any]:
+        """审批一项操作。
+
+        Args:
+            action: 工具名、参数与说明。
+            editable: 是否可以修改命令。
+
+        Returns:
+            决定。
+        """
+        name, arguments = action["name"], action["args"]
         # 只有沙箱内的命令可以不再询问。
-        rule = rule_for(command) if name == "execute" else ()
-        if rule and allowed(command, self.memory.rules):
+        rule = rule_for(arguments.get("command", "")) if name == "execute" else ()
+        if rule and allowed(arguments["command"], self.memory.rules):
             return {"type": "approve"}
-        self.display.request(request)
+        self.display.request(action)
         always = f"  a 批准，并且不再询问 {' '.join(rule)}" if rule else ""
-        change = "  e 修改命令" if command else ""
+        change = "  e 修改命令" if editable else ""
         while True:
             choice = self.read(f"y 批准{always}{change}  n 拒绝> ").strip().lower()
             if choice == "y":
@@ -95,12 +114,60 @@ class Approver:
                 self.memory.rules.append(list(rule))
                 self.memory.save()
                 return {"type": "approve"}
-            if choice == "e" and command:
+            if choice == "e" and editable:
                 edited = {**arguments, "command": self.read("命令> ")}
                 return {"type": "edit", "edited_action": {"name": name, "args": edited}}
             if choice == "n":
-                reason = self.read("原因（会告诉模型，可以留空）> ")
+                reason = self.read("原因，或希望改成什么（会告诉模型，可以留空）> ")
                 return {"type": "reject", "message": reason or "用户拒绝了这项操作"}
+
+    def _ask(self, question: Mapping[str, Any]) -> str:
+        """请用户回答一个问题。
+
+        Args:
+            question: 问题、类型与选项。
+
+        Returns:
+            回答；可以多选时为 JSON 数组。
+        """
+        self.display.note(f"\n{question['question']}")
+        choices = [item["value"] for item in question.get("choices") or ()]
+        for number, value in enumerate(choices, 1):
+            self.display.note(f"  {number}. {value}")
+        if question["type"] != "multi_select":
+            return _chosen(self.read("回答> "), choices)
+        words = self.read("编号或内容，用空格隔开> ").split()
+        return json.dumps([_chosen(word, choices) for word in words], ensure_ascii=False)
+
+    def _reply(self, request: Mapping[str, Any]) -> Any:
+        """回答其他中断，例如 MCP 服务的提问。
+
+        Args:
+            request: 中断的内容。
+
+        Returns:
+            用户输入的 JSON。
+        """
+        self.display.note(json.dumps(request, ensure_ascii=False, indent=2))
+        while True:
+            try:
+                return json.loads(self.read("回答（JSON）> "))
+            except ValueError:
+                self.display.note("不是有效的 JSON，请重新输入")
+
+
+def _chosen(text: str, choices: Sequence[str]) -> str:
+    """把编号转换成对应的选项。
+
+    Args:
+        text: 用户输入。
+        choices: 全部选项。
+
+    Returns:
+        选项；不是有效的编号时为原文。
+    """
+    number = int(text) if text.strip().isdecimal() else 0
+    return choices[number - 1] if 0 < number <= len(choices) else text
 
 
 @dataclass(slots=True)
@@ -135,7 +202,7 @@ class Conversation:
         while True:
             try:
                 text = self._read()
-            except (EOFError, KeyboardInterrupt):
+            except EOFError, KeyboardInterrupt:
                 return
             if text == "/quit":
                 return
@@ -228,7 +295,7 @@ class Conversation:
             self.display.note("已开始新的对话")
         elif name == "/undo" and self.memory.last_run:
             self.undo(self.memory.last_run)
-        elif name == "/approvals" and argument in ("ask", "edits", "auto"):
+        elif name == "/approvals" and argument in APPROVALS:
             self.approvals = argument
             self.display.note(f"审批方式：{argument}")
         else:

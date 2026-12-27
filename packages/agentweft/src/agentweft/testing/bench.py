@@ -167,7 +167,7 @@ class Bench:
         self.services = services
 
     @classmethod
-    async def create(cls, platform: Platform, entries: Iterable[InstanceEntry]) -> "Bench":
+    async def create(cls, platform: Platform, entries: Iterable[InstanceEntry]) -> Bench:
         """创建测试台并核对实例配置。
 
         Args:

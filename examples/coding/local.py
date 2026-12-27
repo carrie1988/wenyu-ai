@@ -3,6 +3,9 @@
 环境变量：`CODING_MODEL_URL`、`CODING_MODEL_KEY`，以及协议 `CODING_MODEL_PROTOCOL`，取值为
 `openai`（默认）或 `anthropic`。备用模型使用同样的三个变量，前缀为 `CODING_FALLBACK_`，没有设置时
 与主模型使用同一个服务。
+
+以下变量由 dcode 读取，必须在启动进程之前设置：`DEEPAGENTS_HOME` 是用户记忆、Skill 与子 Agent 的
+位置；`TAVILY_API_KEY` 用于网页搜索，没有设置时不提供这个工具。
 """
 
 import os

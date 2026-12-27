@@ -3,8 +3,8 @@
 name = "wenyu-ai"
 version = "0.0.0"
 description = "问语·智枢平台与 AgentWeft（问语·智纬）框架的开发仓库"
-requires-python = ">=3.13,<3.14"
-dependencies = ["agentweft[runtime,agents]"]
+requires-python = ">=3.14,<3.15"
+dependencies = ["agentweft[runtime,agents,coding]"]
 
 # 只在开发机和 CI 使用，不进入线上镜像。
 [dependency-groups]
@@ -21,12 +21,15 @@ dev = [
 # 离线评测与模拟器。线上进程不得导入，由 import-linter 规则阻断。
 offline = ["agentweft-eval", "downstream-sim"]
 
-# 编程 Agent 示例额外使用的库：MCP 工具、终端显示，以及经 SOCKS 代理访问模型服务。
-examples = ["httpx-sse==0.4.3", "langchain-mcp-adapters==0.3.2", "rich==15.0.0", "socksio==1.0.0"]
+# 编程 Agent 示例额外使用的库：终端显示，以及经 SOCKS 代理访问模型服务。
+examples = ["httpx-sse==0.4.3", "rich==15.0.0", "socksio==1.0.0"]
 
 [tool.uv]
 package = false
 default-groups = ["dev", "offline", "examples"]
+# dcode 自带的终端界面才需要 langgraph-cli。剔除它，就不会带入 Elastic 许可的 langgraph-api，
+# 也不会把 OpenTelemetry 限制在旧版本。
+override-dependencies = ["langgraph-cli ; sys_platform == 'never'"]
 
 [tool.uv.workspace]
 members = ["packages/agentweft", "packages/evaluation", "simulators"]
@@ -38,10 +41,10 @@ downstream-sim = { workspace = true }
 
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py314"
 src = [".", "packages/agentweft/src", "packages/evaluation/src", "simulators/src"]
-# docs 中的探针与代码示例保留原样；workers 有自己的 Python 版本。
-extend-exclude = ["docs", "workers"]
+# docs 中的探针与代码示例保留原样。
+extend-exclude = ["docs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "C90", "UP", "SIM", "RUF", "ASYNC", "S", "PLE"]
@@ -60,7 +63,7 @@ max-complexity = 12
 
 [tool.mypy]
 strict = true
-python_version = "3.13"
+python_version = "3.14"
 files = [
     "packages/agentweft/src",
     "packages/evaluation/src",

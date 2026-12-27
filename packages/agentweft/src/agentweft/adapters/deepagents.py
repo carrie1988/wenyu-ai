@@ -1,4 +1,8 @@
-"""用 Deep Agents 执行自主节点。模型调用、工具授权、预算与并发仍由内核控制。"""
+"""用 Deep Agents 执行自主节点。模型调用、工具授权、预算与并发仍由内核控制。
+
+Deep Agents 自带的能力默认全部开启：委派子 Agent、保存在内存中的文件工具，以及自动压缩历史。
+没有传入 `backend` 时，文件工具不接触磁盘，也不能执行命令。
+"""
 
 import json
 from dataclasses import dataclass, field
@@ -32,7 +36,7 @@ from agentweft.kernel.scope import RunScope
 
 # 只允许使用声明过的工具的配置名称。
 _PROFILE = "agentweft-declared-tools"
-# Deep Agents 默认附带的文件、命令、待办与委派工具，全部关闭。
+# Deep Agents 默认附带的文件、命令、待办与委派工具，只允许声明的工具时关闭。
 _DEFAULT_TOOLS = frozenset(
     {
         "ls",
@@ -72,6 +76,7 @@ class AgentSpec[Out: BaseModel]:
         actions: 可以提交的写动作，Agent 只能得到提案凭证。
         output: 最终结果的模型。
         max_steps: 模型与工具交替的最多步数。
+        only_declared: 是否只允许使用声明的工具，此时关闭 Deep Agents 自带的工具与子 Agent。
     """
 
     role: ModelRole
@@ -80,6 +85,7 @@ class AgentSpec[Out: BaseModel]:
     tools: tuple[Tool[Any, Any], ...] = ()
     actions: tuple[Action[Any, Any], ...] = ()
     max_steps: int = 40
+    only_declared: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +102,7 @@ class AgentResult[Out: BaseModel]:
 
 
 async def run_agent[Out: BaseModel](
-    run: Run, spec: AgentSpec[Out], request: str
+    run: Run, spec: AgentSpec[Out], request: str, **building: Any
 ) -> AgentResult[Out]:
     """执行一个自主节点。中途崩溃时整个节点重跑，不保存中间对话。
 
@@ -104,6 +110,8 @@ async def run_agent[Out: BaseModel](
         run: 运行接口。
         spec: 节点声明。
         request: 交给 Agent 的任务。
+        building: 传给 `create_deep_agent` 的其他参数，例如 `subagents`、`skills`、`backend` 与
+            `middleware`。
 
     Returns:
         结构化结果与提案凭证。
@@ -116,16 +124,20 @@ async def run_agent[Out: BaseModel](
     tickets: list[ActionTicket] = []
     tools: list[BaseTool] = [_read_tool(scope, tool) for tool in spec.tools]
     tools += [_write_tool(scope, action, tickets) for action in spec.actions]
-    allowed = frozenset(tool.name for tool in tools) | {spec.output.__name__}
-    if len(allowed) != len(tools) + 1:
+    tools += building.pop("tools", ())
+    declared = frozenset(tool.name for tool in tools) | {spec.output.__name__}
+    if len(declared) != len(tools) + 1:
         raise MisuseError("工具、写动作或输出模型的名称重复")
-    model = kernel_model(run, spec.role, _PROFILE, allowed=allowed)
+    restricted: dict[str, Any] = {}
+    if spec.only_declared:
+        restricted = {"harness": _PROFILE, "allowed": declared}
+    options: dict[str, Any] = {"checkpointer": False} | building
     agent: Any = create_deep_agent(
-        model=model,
+        model=kernel_model(run, spec.role, **restricted),
         tools=tools,
         system_prompt=spec.instructions,
         response_format=ToolStrategy(spec.output),
-        checkpointer=False,
+        **options,
     )
     try:
         state = await agent.ainvoke(

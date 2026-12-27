@@ -35,6 +35,8 @@ AGENT = AgentSpec(
     actions=(PUBLISH,),
     output=Conclusion,
     max_steps=20,
+    # 助理只做一件事，不需要子 Agent 与文件工具。
+    only_declared=True,
 )
 
 

@@ -171,9 +171,9 @@ def _edited(edit: FileEdit, content: bytes | None) -> bytes | None:
 
 
 class FileEditing(AgentMiddleware[Any, Any, Any]):
-    """提供 `edit_files` 工具。在审批之前算好差异，无法执行的修改直接退回给模型，不打扰用户。
+    """提供 `edit_files` 工具，补充 dcode 每次只改一个文件的工具。
 
-    必须放在审批中间件的外层。
+    在审批之前算好差异，无法执行的修改直接退回给模型，不打扰用户。必须放在审批中间件的外层。
 
     Attributes:
         sandbox: 执行环境。
@@ -190,29 +190,30 @@ class FileEditing(AgentMiddleware[Any, Any, Any]):
         """
         self.sandbox = sandbox
         self.reviews = reviews
+        # 按任务编号保存：几个子 Agent 同时修改时，模型给出的调用编号可能相同。
         self._plans: dict[str, Plan] = {}
         self.tools: Sequence[BaseTool] = [
             StructuredTool.from_function(
                 coroutine=self._edit_files,
                 name=EDIT_FILES,
-                description="新建、修改或删除文件，可以一次修改多个。修改前应先读取文件。",
+                description="一次新建、修改或删除多个文件，要么全部生效，要么全部不改。先读取再修改。",
                 args_schema=EditFilesInput,
                 handle_tool_error=True,
             )
         ]
 
-    def describe(self, tool_call: Mapping[str, Any], state: Any = None, runtime: Any = None) -> str:
+    def describe(self, tool_call: Mapping[str, Any], state: Any, runtime: Any) -> str:
         """给出展示用的差异，形式符合审批中间件的要求。
 
         Args:
-            tool_call: 工具调用。
+            tool_call: 未使用。
             state: 未使用。
-            runtime: 未使用。
+            runtime: 运行信息，用来找到对应的修改。
 
         Returns:
             差异文本。
         """
-        return self._plans[tool_call["id"]].diff()
+        return self._plans[call_key(runtime)].diff()
 
     async def awrap_tool_call(
         self,
@@ -235,9 +236,10 @@ class FileEditing(AgentMiddleware[Any, Any, Any]):
             plan = await plan_edits(self.sandbox, edits)
         except ValueError as error:
             return refused(request, str(error))
-        if not self._same_as_reviewed(call_key(request), plan.digest()):
+        key = call_key(request.runtime)
+        if not self._same_as_reviewed(key, plan.digest()):
             return refused(request, "文件在等待审批期间被修改过，请重新读取再提出修改")
-        self._plans[str(request.tool_call["id"])] = plan
+        self._plans[key] = plan
         return await handler(request)
 
     def _same_as_reviewed(self, key: str, digest: str) -> bool:
@@ -269,7 +271,7 @@ class FileEditing(AgentMiddleware[Any, Any, Any]):
         Raises:
             ToolException: 写入失败，文件没有变化。
         """
-        plan = self._plans.pop(str(runtime.tool_call_id))
+        plan = self._plans.pop(call_key(runtime))
         if problem := await self.sandbox.replace(plan.updates):
             raise ToolException(f"没有修改任何文件。{problem}")
         return "已修改: " + ", ".join(item.path for item in plan.updates)

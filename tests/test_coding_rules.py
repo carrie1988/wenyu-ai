@@ -6,13 +6,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
-from langchain_core.messages import AIMessage, AnyMessage, ToolCall, ToolMessage
 
 from agentweft.contracts import AgentWeftError
 from examples.coding.command_rules import allowed, rule_for
 from examples.coding.contracts import Settings
+from examples.coding.supervision import Ledger, Record
 from examples.coding.verification import is_reading, verify
-from examples.coding.workspace import Journal, Workspace
+from examples.coding.workspace import Journal, Workspace, assistant_id, refuse_links_outside
 
 
 @pytest.mark.parametrize(
@@ -71,30 +71,26 @@ def test_reading_commands_are_not_checks(command: str, reading: bool) -> None:
     assert is_reading(command) is reading
 
 
-def _turn(*steps: tuple[str, int | None]) -> list[AnyMessage]:
-    """生成一轮的消息。
+def _turn(*steps: tuple[str, int | None]) -> list[Record]:
+    """生成一轮的执行记录，每一步在上一步结束之后开始。
 
     Args:
-        steps: 命令与退出码；命令为 edit 时表示一次文件修改，退出码非 0 表示修改失败。
+        steps: 命令与退出码，None 表示中途中断。命令为 edit 时表示一次文件修改，非 0 表示失败。
 
     Returns:
-        消息。
+        执行记录。
     """
-    messages: list[AnyMessage] = []
+    records: list[Record] = []
     for index, (command, code) in enumerate(steps):
         editing = command == "edit"
-        name, arguments = ("edit_files", {}) if editing else ("execute", {"command": command})
-        call = ToolCall(name=name, args=arguments, id=str(index))
-        messages.append(AIMessage(content="", tool_calls=[call]))
-        messages.append(
-            ToolMessage(
-                "",
-                tool_call_id=str(index),
-                status="error" if code else "success",
-                artifact=None if editing or code is None else {"exit_code": code},
-            )
-        )
-    return messages
+        record = Record(tool="write_file" if editing else "execute", started=10 * index + 1)
+        if not editing:
+            record.command = command
+        if code is not None:
+            record.finished, record.succeeded = record.started + 5, not (editing and code)
+            record.exit_code = None if editing else code
+        records.append(record)
+    return records
 
 
 @pytest.mark.parametrize(
@@ -109,6 +105,7 @@ def _turn(*steps: tuple[str, int | None]) -> list[AnyMessage]:
         ([("edit", 0), ("pytest", 1), ("pytest", 0)], "passed"),
         ([("edit", 0), ("pytest", 1), ("edit", 0)], "unverified"),
         ([("edit", 0), ("pytest", 0), ("edit", 1)], "passed"),
+        ([("edit", 0), ("pytest", 0), ("edit", None)], "unverified"),
         ([("edit", 0), ('pytest; echo "exit=$?"', 0)], "unverified"),
         ([("edit", 0), ("pytest || true", 0)], "unverified"),
         ([("edit", 0), ("(pytest); cat log", 0)], "unverified"),
@@ -122,12 +119,36 @@ def test_verification_uses_checks_after_the_last_edit(
 ) -> None:
     """只有最后一次修改之后、没有掩盖失败的检查才有效；失败的检查必须由同一条命令重新通过。"""
     edited = any(item == ("edit", 0) for item in steps)
-    assert verify(_turn(*steps), changed=edited).status == status
+    assert verify(_turn(*steps), Path("/w"), changed=edited).status == status
 
 
 def test_changes_made_only_by_commands_are_unverified() -> None:
     """只由命令造成的修改，无法确定检查是否在它之后。"""
-    assert verify(_turn(("pytest", 0)), changed=True).status == "unverified"
+    assert verify(_turn(("pytest", 0)), Path("/w"), changed=True).status == "unverified"
+
+
+def test_checks_overlapping_an_edit_do_not_count() -> None:
+    """检查开始时修改还没有完成，例如由子 Agent 同时进行，检查未必看到修改后的内容。"""
+    edited = Record(tool="edit_files", started=1, finished=10, succeeded=True)
+    check = Record(
+        tool="execute", command="pytest", started=5, finished=20, succeeded=True, exit_code=0
+    )
+    assert verify([edited, check], Path("/w"), changed=True).status == "unverified"
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [("/memory/AGENTS.md", "no_changes"), ("/w/a.py", "unverified"), ("a.py", "unverified")],
+)
+def test_only_changes_to_the_project_need_checks(path: str, status: str) -> None:
+    """更新工作区以外的内容不需要检查，例如用户的长期记忆。"""
+    written = Record(tool="write_file", path=path, started=1, finished=2, succeeded=True)
+    assert verify([written], Path("/w"), changed=False).status == status
+
+
+def test_ledger_survives_an_empty_start(tmp_path: Path) -> None:
+    """没有登记过任何调用时，记录为空。"""
+    assert Ledger(tmp_path / "none").records() == []
 
 
 def _workspace(base: Path, name: str = "app", user: str = "alice") -> Workspace:
@@ -155,6 +176,30 @@ def test_workspace_cannot_leave_the_root(tmp_path: Path, name: str) -> None:
         _workspace(tmp_path, name)
     with pytest.raises(AgentWeftError):
         _workspace(tmp_path, "alice", user="..")
+
+
+def test_each_user_has_a_separate_memory(tmp_path: Path) -> None:
+    """不同用户的记忆目录不同，彼此不可见，但插件对所有人可读。"""
+    (tmp_path / "root/alice/app").mkdir(parents=True)
+    (tmp_path / "root/a.lice/app").mkdir(parents=True)
+    mine, other = (_workspace(tmp_path, user=user).boundary for user in ("alice", "a.lice"))
+    assert mine.memory != other.memory
+    assert mine.memory.name == assistant_id("alice")
+    assert mine.memory.parent in mine.hidden and other.memory not in mine.writable
+    assert mine.plugins == other.plugins
+
+
+def test_definitions_read_by_the_host_cannot_point_elsewhere(tmp_path: Path) -> None:
+    """子 Agent 的定义由本进程直接读取，因此拒绝指向别处的符号链接；内部的链接可以使用。"""
+    root, secret = tmp_path.resolve() / "app", tmp_path / "secret.md"
+    agents = root / "agents"
+    (agents / "critic").mkdir(parents=True)
+    secret.write_text("SECRET")
+    (agents / "inside").symlink_to(agents / "critic")
+    refuse_links_outside(root, "agents", "missing")
+    (agents / "critic" / "AGENTS.md").symlink_to(secret)
+    with pytest.raises(AgentWeftError):
+        refuse_links_outside(root, "agents")
 
 
 def test_root_must_not_contain_the_home_directory() -> None:

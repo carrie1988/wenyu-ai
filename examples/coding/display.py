@@ -1,5 +1,6 @@
 """把任务事件与报告显示在终端上。"""
 
+import difflib
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -20,6 +21,13 @@ _TITLES = {
     "execute": "执行",
     "run_on_host": "在沙箱外执行",
     "edit_files": "修改文件",
+    "write_file": "写入文件",
+    "edit_file": "修改文件",
+    "delete": "删除",
+    "task": "委派子 Agent",
+    "fetch_url": "读取网页",
+    "web_search": "搜索网页",
+    "js_eval": "运行脚本",
     "read_file": "读取",
     "ls": "列出目录",
     "glob": "查找文件",
@@ -46,7 +54,10 @@ class Display:
             console: 输出目标。
         """
         self.console = console
-        self._in_text = False
+        # 正在输出文字的子 Agent，主 Agent 为空；没有在输出文字时为 None。
+        self._speaker: str | None = None
+        # 已经显示过的调用。
+        self._shown: set[str] = set()
 
     def event(self, kind: str, payload: Mapping[str, Any]) -> None:
         """显示一个任务事件，不认识的类型不显示。
@@ -56,12 +67,9 @@ class Display:
             payload: 事件内容。
         """
         if kind == "text.delta":
-            self._in_text = True
-            self.console.print(payload["text"], end="", markup=False, highlight=False)
+            self._speak(payload.get("agent", ""), payload["text"])
             return
-        if self._in_text:
-            self._in_text = False
-            self.console.print()
+        self._pause()
         if kind == "progress" and payload.get("stage") == "started":
             self._started(payload)
         elif kind == "progress" and payload.get("succeeded") is False:
@@ -69,19 +77,43 @@ class Display:
         elif kind == "progress" and payload.get("exit_code"):
             self.console.print(f"  [red]退出码 {payload['exit_code']}[/red]")
 
+    def _speak(self, agent: str, text: str) -> None:
+        """显示一段文字，换了 Agent 时另起一行并标明名称。
+
+        Args:
+            agent: 子 Agent 的名称；主 Agent 为空。
+            text: 文字。
+        """
+        if agent != self._speaker:
+            self._pause()
+            self._speaker = agent
+            self.console.print(_label(agent), end="")
+        self.console.print(text, end="", markup=False, highlight=False)
+
+    def _pause(self) -> None:
+        """结束正在输出的文字。"""
+        if self._speaker is not None:
+            self._speaker = None
+            self.console.print()
+
     def _started(self, payload: Mapping[str, Any]) -> None:
         """显示开始执行的工具。
 
         Args:
             payload: 事件内容。
         """
-        title = _TITLES.get(payload["tool"], payload["tool"])
-        self.console.print(f"[cyan]●[/cyan] {escape(title)}", end="")
-        if "diff" in payload:
-            self.console.print()
-            self.diff(payload["diff"])
+        if payload["call"] in self._shown:
             return
+        self._shown.add(payload["call"])
+        title = _TITLES.get(payload["tool"], payload["tool"])
+        self.console.print(
+            f"[cyan]●[/cyan] {_label(payload.get('agent', ''))}{escape(title)}", end=""
+        )
         arguments = payload.get("arguments", {})
+        if text := payload.get("diff") or difference(payload["tool"], arguments):
+            self.console.print()
+            self.diff(text)
+            return
         if payload["tool"] == "write_todos":
             self.console.print()
             for item in arguments.get("todos", []):
@@ -105,8 +137,9 @@ class Display:
         """
         title = _TITLES.get(request["name"], request["name"])
         self.console.print(f"\n[bold yellow]需要批准：{escape(title)}[/bold yellow]")
-        if request["name"] == "edit_files":
-            self.diff(request["description"])
+        shown = difference(request["name"], request["args"])
+        if text := request["description"] if request["name"] == "edit_files" else shown:
+            self.diff(text)
             return
         for name, value in request["args"].items():
             self.console.print(f"  {escape(name)}: {escape(_text(value))}")
@@ -127,11 +160,24 @@ class Display:
             verification = output["verification"]
             check = f"：{escape(verification['check'])}" if verification["check"] else ""
             self.console.print(f"{_VERIFICATION[verification['status']]}{check}")
+            self._grade(output["grade"])
         usage = view["usage"] or {}
         self.console.print(
             f"[dim]输入 {usage.get('input_tokens', 0)} 令牌，输出 {usage.get('output_tokens', 0)} "
             f"令牌，工具 {usage.get('tool_calls', 0)} 次，任务 {view['run_id']}[/dim]"
         )
+
+    def _grade(self, grade: Mapping[str, Any] | None) -> None:
+        """显示评审结论。
+
+        Args:
+            grade: 结论；没有评审时为 None。
+        """
+        if grade and grade["result"] == "satisfied":
+            self.console.print("[green]达到完成标准[/green]")
+        elif grade:
+            reasons = "；".join(grade["gaps"]) or grade["explanation"]
+            self.console.print(f"[red]没有达到完成标准：{escape(reasons)}[/red]")
 
     def note(self, text: str) -> None:
         """显示一行提示。
@@ -140,6 +186,36 @@ class Display:
             text: 提示。
         """
         self.console.print(f"[dim]{escape(text)}[/dim]")
+
+
+def difference(tool: str, arguments: Mapping[str, Any]) -> str:
+    """由参数生成 dcode 修改单个文件的差异。
+
+    Args:
+        tool: 工具名。
+        arguments: 工具参数。
+
+    Returns:
+        统一格式的差异；其他工具为空。写入文件时不知道原来的内容，全部显示为新增。
+    """
+    names = {"write_file": ("", "content"), "edit_file": ("old_string", "new_string")}
+    if tool not in names:
+        return ""
+    before, after = (str(arguments.get(name, "")).splitlines() for name in names[tool])
+    path = str(arguments.get("file_path", ""))
+    return "\n".join(difflib.unified_diff(before, after, path, path, lineterm=""))
+
+
+def _label(agent: str) -> str:
+    """生成子 Agent 的标注。
+
+    Args:
+        agent: 子 Agent 的名称；主 Agent 为空。
+
+    Returns:
+        带样式的文字。
+    """
+    return f"[magenta]{escape(agent)}[/magenta] " if agent else ""
 
 
 def summary(arguments: Mapping[str, Any]) -> str:

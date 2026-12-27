@@ -22,7 +22,7 @@ from rich.console import Console
 
 from examples.coding.client import RunClient, ServiceError
 from examples.coding.display import Display
-from examples.coding.terminal import Approver, Conversation, Memory
+from examples.coding.terminal import APPROVALS, Approver, Conversation, Memory
 
 # 表示服务或沙箱不可用的错误码。
 _NOT_READY = frozenset({"unavailable", "unauthenticated", "forbidden", "disabled", "unsupported"})
@@ -55,28 +55,32 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     execute = commands.add_parser("exec", parents=[common], help="执行一轮后退出")
     execute.add_argument("text", help="要求")
     execute.add_argument("--continues", help="接着哪个任务继续")
+    execute.add_argument("--rubric", help="完成标准，由评审模型逐条核对")
     execute.add_argument("--prices", type=float, nargs=2, metavar=("输入", "输出"))
     for item, default in ((chat, "ask"), (execute, "auto")):
-        item.add_argument("--approvals", choices=("ask", "edits", "auto"), default=default)
+        item.add_argument("--approvals", choices=APPROVALS, default=default)
     for name, title in (("attach", "查看或继续处理一个任务"), ("undo", "撤销一个任务的修改")):
         commands.add_parser(name, parents=[common], help=title).add_argument("run_id")
     return parser.parse_args(argv)
 
 
-def execute(conversation: Conversation, text: str, continues: str | None) -> dict[str, Any]:
+def execute(
+    conversation: Conversation, text: str, continues: str | None, rubric: str | None = None
+) -> dict[str, Any]:
     """执行一轮任务，不询问用户。需要审批时停下，任务保持等待，可以用 `attach` 处理。
 
     Args:
         conversation: 对话。
         text: 要求。
         continues: 接着哪个任务继续。
+        rubric: 完成标准；None 表示不评审。
 
     Returns:
         摘要，`status` 为 completed、failed、cancelled 或 needs_human。
     """
     client, display = conversation.client, conversation.display
     task = {**conversation.workspace, "text": text, "approvals": conversation.approvals}
-    run_id = client.start("coding", {**task, "continues": continues})
+    run_id = client.start("coding", {**task, "continues": continues, "rubric": rubric})
     view: dict[str, Any] = {}
     for kind, payload in client.events(run_id):
         display.event(kind, payload)
@@ -93,6 +97,7 @@ def execute(conversation: Conversation, text: str, continues: str | None) -> dic
         "changed_paths": [item["path"] for item in output.get("changed", [])],
         "commands": output.get("commands", []),
         "verification": output.get("verification"),
+        "grade": output.get("grade"),
         "approvals": [item["detail"]["request"] for item in view["waits"]],
         "usage": view["usage"],
         "error": view["error"],
@@ -111,7 +116,8 @@ def exit_code(summary: dict[str, Any]) -> int:
     if summary["status"] == "needs_human":
         return 2
     if summary["status"] == "completed":
-        return 1 if summary["verification"]["status"] == "failed" else 0
+        satisfied = summary["grade"] is None or summary["grade"]["result"] == "satisfied"
+        return 0 if satisfied and summary["verification"]["status"] != "failed" else 1
     code = (summary["error"] or {}).get("code")
     return 3 if code in _NOT_READY else 4 if code == "internal" else 1
 
@@ -165,7 +171,7 @@ def _run(conversation: Conversation, options: argparse.Namespace) -> int:
         conversation.chat()
         return 0
     if options.command == "exec":
-        summary = execute(conversation, options.text, options.continues)
+        summary = execute(conversation, options.text, options.continues, options.rubric)
         if options.prices and summary["usage"]:
             counts = (summary["usage"]["input_tokens"], summary["usage"]["output_tokens"])
             spent = sum(count * price for count, price in zip(counts, options.prices, strict=True))

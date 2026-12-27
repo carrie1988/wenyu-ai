@@ -193,5 +193,5 @@ def _check(response: httpx2.Response) -> None:
     try:
         error = response.json()["error"]
         raise ServiceError(error["code"], error["message"])
-    except (ValueError, KeyError, TypeError):
+    except ValueError, KeyError, TypeError:
         raise ServiceError("internal", f"服务返回 HTTP {response.status_code}") from None

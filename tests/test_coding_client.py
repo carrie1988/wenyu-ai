@@ -11,6 +11,7 @@ from typing import Any
 import httpx2
 import pytest
 from fastapi.sse import KEEPALIVE_COMMENT
+from pydantic import JsonValue
 from rich.console import Console
 
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase
@@ -18,6 +19,7 @@ from agentweft.testing import call_tool
 from examples.coding.__main__ import main
 from examples.coding.client import RunClient, ServiceError
 from examples.coding.display import Display
+from examples.coding.terminal import Approver, Memory
 from tests.coding import Coding, edit
 from tests.serving import listening
 
@@ -183,20 +185,42 @@ def test_chat_approves_remembers_and_undoes(
 def test_chat_rejects_edits_and_answers(
     tmp_path: Path, short: Path, dsn: Dsn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """可以拒绝、改写命令和回答问题，内容都会传给模型。"""
+    """可以拒绝命令、改写沙箱外的命令，并用编号或文字回答问题，内容都会传给模型。"""
+    choices: list[JsonValue] = [{"value": "测试"}, {"value": "文档"}]
     coding = Coding(
         tmp_path,
         call_tool("execute", command="rm -rf /"),
-        call_tool("execute", command="echo a > out"),
-        call_tool("ask_user", question="端口？", options=["80"]),
+        call_tool("run_on_host", command="echo a > out", reason="演示"),
+        call_tool(
+            "ask_user",
+            questions=[
+                {"question": "端口？", "type": "text"},
+                {"question": "先做哪个？", "type": "multiple_choice", "choices": choices},
+                {"question": "还要做？", "type": "multi_select", "choices": choices},
+            ],
+        ),
         "完成",
     )
-    _typed(monkeypatch, "开始", "x", "a", "n", "太危险", "e", "echo b > out", "8080")
+    typed = ("开始", "x", "a", "n", "太危险", "e", "echo b > out", "8080", "2", "1 发布")
+    _typed(monkeypatch, *typed)
     assert _commandline(coding, dsn, short, ["chat"]) == [0]
     contents = [str(item["content"]) for item in coding.results()]
     assert "太危险" in contents[0]
-    assert contents[2] == "8080"
+    assert all(text in contents[2] for text in ("8080", "文档", '["测试", "发布"]'))
     assert (coding.workspace / "out").read_text() == "b\n"
+
+
+def test_other_waits_can_be_answered(tmp_path: Path) -> None:
+    """信任 Skill 目录时回答是否；不认识的中断原样展示，由用户输入 JSON。"""
+    output = io.StringIO()
+    typed = iter(["y", "", "不是 JSON", '{"ok": true}'])
+    display, memory = Display(Console(file=output)), Memory(tmp_path / "memory")
+    approver = Approver(display, memory, lambda _: next(typed))
+    trust = {"type": "skill_trust", "skill": "release", "directory": "/skills"}
+    assert approver.decide(trust) == {"approved": True}
+    assert approver.decide(trust) == {"approved": False}
+    assert approver.decide({"type": "mcp_elicitation"}) == {"ok": True}
+    assert "mcp_elicitation" in output.getvalue()
 
 
 def test_interrupt_cancels_and_next_input_continues(
@@ -288,12 +312,46 @@ def test_service_errors_keep_their_code() -> None:
         assert caught.value.code == code
 
 
+def test_delegated_work_and_single_file_changes_are_shown() -> None:
+    """子 Agent 的文字与操作标明名称；修改单个文件时显示差异；恢复后重复的通知只显示一次。"""
+    output = io.StringIO()
+    display = Display(Console(file=output, width=200))
+    for agent, text in (("", "我来委派"), ("critic", "正在"), ("critic", "审查"), ("", "好的")):
+        display.event("text.delta", {"text": text, **({"agent": agent} if agent else {})})
+    arguments = {"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"}
+    started = {"call": "1", "stage": "started", "agent": "critic", "tool": "edit_file"}
+    for _ in range(2):
+        display.event("progress", {**started, "arguments": arguments})
+    display.request({"name": "write_file", "args": {"file_path": "b.py", "content": "y = 1"}})
+    lines = [line.rstrip() for line in output.getvalue().splitlines()]
+    assert lines[:4] == ["我来委派", "critic 正在审查", "好的", "● critic 修改文件"]
+    assert lines.count("+x = 2") == 1
+    assert {"-x = 1", "+y = 1"} <= set(lines)
+
+
+def test_unmet_rubric_fails_the_command(
+    tmp_path: Path, short: Path, dsn: Dsn, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """没有达到完成标准时退出码为 1；再次查看任务时说明差在哪里。"""
+    gap: dict[str, JsonValue] = {"name": "有文档", "passed": False, "gap": "缺少 README"}
+    graded = call_tool("GraderResponse", result="failed", explanation="无法判断", criteria=[gap])
+    coding = Coding(tmp_path, "完成了", graded)
+    assert _commandline(coding, dsn, short, ["exec", "写文档", "--rubric", "有文档"]) == [1]
+    grade = json.loads(capsys.readouterr().out)["grade"]
+    assert grade["gaps"] == ["有文档：缺少 README"]
+    output = io.StringIO()
+    report = {"changed": [], "verification": {"status": "no_changes", "check": None}}
+    view = {"run_id": "1", "error": None, "usage": None, "output": {**report, "grade": grade}}
+    Display(Console(file=output, width=200)).report(view)
+    assert "没有达到完成标准：有文档：缺少 README" in output.getvalue()
+
+
 def test_untrusted_text_cannot_change_the_display() -> None:
     """工具参数与错误信息中的标记原样显示，不会被解释成样式。"""
     output = io.StringIO()
     display = Display(Console(file=output, width=200))
-    started = {"stage": "started", "tool": "execute", "arguments": {"command": "[bold]x[/bold]"}}
-    display.event("progress", started)
+    started = {"call": "1", "stage": "started", "tool": "execute"}
+    display.event("progress", {**started, "arguments": {"command": "[bold]x[/bold]"}})
     display.event("text.delta", {"text": "[red]y[/red]"})
     assert "[bold]x[/bold]" in output.getvalue()
     assert "[red]y[/red]" in output.getvalue()

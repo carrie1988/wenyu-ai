@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from agentweft.adapters.dcode_hosting import Profile
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase
 from examples.coding.confinement import Boundary, host_environment
 from examples.coding.contracts import Change, Settings
@@ -73,7 +74,7 @@ class Workspace:
     boundary: Boundary
 
     @classmethod
-    def locate(cls, settings: Settings, user: str, name: str) -> "Workspace":
+    def locate(cls, settings: Settings, user: str, name: str) -> Workspace:
         """定位工作区，确认它在允许的根目录之内。
 
         Args:
@@ -96,9 +97,17 @@ class Workspace:
         if home.is_relative_to(root):
             raise ValueError("工作区的根目录不能包含用户目录")
         path = subdirectory(root, name)
-        state = states / hashlib.sha256(str(path).encode()).hexdigest()[:16]
-        hidden = (Path(shared).expanduser().resolve(), states)
-        boundary = Boundary(path, state / "private", hidden, home, settings.loopback)
+        state = states / _digest(str(path))
+        profile = Profile.of(assistant_id(user))
+        boundary = Boundary(
+            workspace=path,
+            private=state / "private",
+            memory=profile.own,
+            plugins=profile.plugins,
+            hidden=(Path(shared).expanduser().resolve(), states, profile.root),
+            home=home,
+            loopback=settings.loopback,
+        )
         return cls(path, state, boundary)
 
     def run_directory(self, run_id: UUID) -> Path:
@@ -140,6 +149,59 @@ class Workspace:
             else:
                 raise _rejected("工作区正在被另一个任务使用", ErrorCode.CONFLICT)
             yield
+
+
+def assistant_id(user: str) -> str:
+    """得出用户在 dcode 中的名称，记忆、Skill 与子 Agent 按它分开存放。
+
+    Args:
+        user: 用户编号。
+
+    Returns:
+        只含字母、数字、下划线与连字符的名称，不同用户不会相同。
+    """
+    return f"{re.sub(r'[^A-Za-z0-9_-]', '-', user)}-{_digest(user)}"
+
+
+def _digest(text: str) -> str:
+    """计算简短的摘要，用作目录名。
+
+    Args:
+        text: 文字。
+
+    Returns:
+        16 个字符。
+    """
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def refuse_links_outside(root: Path, *names: str) -> None:
+    """确认其中没有指向别处的符号链接。用于由本进程直接读写、不经过沙箱的文件，例如子 Agent 的定义。
+
+    Args:
+        root: 不允许离开的目录，已解析符号链接。
+        names: 要检查的文件或目录，相对 `root`。
+
+    Raises:
+        AgentWeftError: 有符号链接指向 `root` 之外。
+    """
+    for name in names:
+        for path in (root / name, *(root / name).rglob("*")):
+            if not path.resolve().is_relative_to(root):
+                raise _rejected(f"不允许使用指向其他位置的符号链接: {path}")
+
+
+def replace_file(file: Path, text: str) -> None:
+    """保存文件。中途崩溃时保留原来的内容。
+
+    Args:
+        file: 位置，上级目录不存在时创建。
+        text: 内容。
+    """
+    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = file.with_suffix(".tmp")
+    temporary.write_text(text)
+    os.replace(temporary, file)
 
 
 def subdirectory(parent: Path, name: str) -> Path:
@@ -367,7 +429,4 @@ class Journal:
         Args:
             segments: 全部分段。
         """
-        self.file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = self.file.with_suffix(".tmp")
-        temporary.write_text(json.dumps(segments))
-        os.replace(temporary, self.file)
+        replace_file(self.file, json.dumps(segments))

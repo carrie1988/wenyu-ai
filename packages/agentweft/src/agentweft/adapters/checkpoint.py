@@ -4,14 +4,19 @@
 这里在写入检查点的同一事务内先锁定任务行并核对代次，核对失败时整笔写入回滚。
 """
 
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import psycopg
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata
+from langgraph.checkpoint.base import (
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+)
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncCursor, sql
 from psycopg.rows import DictRow, dict_row
@@ -20,6 +25,8 @@ from agentweft.storage.database import Connection, Database
 
 # 检查点所在的模式，与业务表分开授权。
 CHECKPOINT_SCHEMA = "agentweft_checkpoint"
+# 检查点元数据中的键，值为内容来自哪个任务。带有它的检查点还没有收到新的输入。
+COPIED_FROM = "agentweft_copied_from"
 # 授权与清理函数。检查点的 `thread_id` 就是任务编号；任务结束已久或已被删除时，检查点不再需要。
 _ACCESS = """
 GRANT USAGE ON SCHEMA agentweft_checkpoint TO aw_worker;
@@ -149,6 +156,34 @@ class FencedCheckpointSaver(AsyncPostgresSaver):
             self._progressed()
         return saved
 
+    async def adopt(
+        self, saved: CheckpointTuple, namespace: str, values: Mapping[str, Any]
+    ) -> None:
+        """把另一个任务的检查点作为当前任务的起点。
+
+        Args:
+            saved: 另一个任务的检查点。
+            namespace: 图所在的命名空间，主图为空。
+            values: 增量通道的完整内容，检查点中只保存了它们变化的部分。
+
+        Raises:
+            LeaseLostError: 租约已失效，检查点未写入。
+        """
+        checkpoint = saved.checkpoint.copy()
+        checkpoint["channel_values"] = {**checkpoint["channel_values"], **values}
+        metadata = {
+            "source": "fork",
+            "step": saved.metadata.get("step", 0),
+            "parents": {},
+            COPIED_FROM: saved.config["configurable"]["thread_id"],
+        }
+        target: RunnableConfig = {
+            "configurable": {"thread_id": str(self.run_id), "checkpoint_ns": namespace}
+        }
+        await self.aput(
+            target, checkpoint, cast(CheckpointMetadata, metadata), checkpoint["channel_versions"]
+        )
+
     async def aput_writes(
         self,
         config: RunnableConfig,
@@ -198,7 +233,7 @@ class FencedCheckpointSaver(AsyncPostgresSaver):
         raise NotImplementedError("检查点清理由运维任务负责")
 
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
-        """禁用：复制会写入没有租约保护的任务。
+        """禁用：上游没有实现，而且会写入没有租约保护的任务。接着旧任务继续时使用 `adopt`。
 
         Args:
             source_thread_id: 未使用。
@@ -207,7 +242,7 @@ class FencedCheckpointSaver(AsyncPostgresSaver):
         Raises:
             NotImplementedError: 始终抛出。
         """
-        raise NotImplementedError("不支持复制任务")
+        raise NotImplementedError("请用 run_graph 的 continues 参数接着旧任务继续")
 
     async def aprune(self, thread_ids: Sequence[str], *, strategy: str = "keep_latest") -> None:
         """禁用：线上进程不清理检查点。

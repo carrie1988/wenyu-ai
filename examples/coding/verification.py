@@ -5,16 +5,18 @@
 """
 
 import shlex
-from collections.abc import Iterator, Sequence
-
-from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
+from collections.abc import Sequence
+from pathlib import Path
 
 from examples.coding.contracts import Command, Verification
 from examples.coding.editing import EDIT_FILES
-from examples.coding.supervision import exit_code_of
+from examples.coding.supervision import Record
+from examples.coding.tools import RUN_ON_HOST
 
+# 修改文件的工具，前三个由 dcode 提供。
+EDITING = frozenset({"write_file", "edit_file", "delete", EDIT_FILES})
 # 执行命令的工具，值为是否在沙箱内执行。
-_COMMAND_TOOLS = {"execute": True, "run_on_host": False}
+_COMMAND_TOOLS = {"execute": True, RUN_ON_HOST: False}
 # 只读取或搜索内容的程序。
 _READING = frozenset(
     {"cat", "head", "tail", "less", "ls", "tree", "pwd", "wc", "stat", "file", "du", "which"}
@@ -99,58 +101,66 @@ def _reads_only(words: Sequence[str]) -> bool:
     return words[0] in _READING
 
 
-def executed(messages: Sequence[AnyMessage]) -> Iterator[Command | None]:
-    """按顺序列出已有结果的命令与成功的文件修改。
+def commands(records: Sequence[Record]) -> list[Command]:
+    """列出执行过的命令。
 
     Args:
-        messages: 本轮的消息。
+        records: 有副作用的调用。
 
-    Yields:
-        命令；None 表示一次文件修改。
+    Returns:
+        命令，顺序不变。
     """
-    results = {item.tool_call_id: item for item in messages if isinstance(item, ToolMessage)}
-    for message in messages:
-        for call in message.tool_calls if isinstance(message, AIMessage) else ():
-            result = results.get(str(call["id"]))
-            if result is None:
-                continue
-            if call["name"] == EDIT_FILES and result.status == "success":
-                yield None
-            elif call["name"] in _COMMAND_TOOLS:
-                yield Command(
-                    command=str(call["args"].get("command", "")),
-                    exit_code=exit_code_of(result),
-                    sandboxed=_COMMAND_TOOLS[call["name"]],
-                )
+    return [
+        Command(command=item.command, exit_code=item.exit_code, sandboxed=_COMMAND_TOOLS[item.tool])
+        for item in records
+        if item.tool in _COMMAND_TOOLS
+    ]
 
 
-def verify(messages: Sequence[AnyMessage], *, changed: bool) -> Verification:
+def verify(records: Sequence[Record], root: Path, *, changed: bool) -> Verification:
     """得出完成证据。
 
     Args:
-        messages: 本轮的消息。
+        records: 有副作用的调用，按开始时间排列。
+        root: 工作区。对其他位置的修改不需要检查，例如更新用户的长期记忆。
         changed: 工作区的内容是否有变化，包括由命令造成的变化。
 
     Returns:
         完成证据。
     """
-    edited = False
-    checks: dict[str, bool] = {}
-    for command in executed(messages):
-        if command is None:
-            edited = True
-            checks.clear()
-        elif command.exit_code == 0 and hides_failure(command.command):
-            continue
-        elif not is_reading(command.command) and command.exit_code is not None:
-            checks.pop(command.command, None)
-            checks[command.command] = command.exit_code == 0
-    if not edited:
+    # 结果不明的修改也可能已经生效；与检查同时进行的修改，检查未必看到。
+    edits = [
+        item.finished or item.started
+        for item in records
+        if item.tool in EDITING
+        and item.succeeded is not False
+        and (root / item.path).is_relative_to(root)
+    ]
+    if not edits:
         # 只由命令造成的修改无法确定发生在哪条命令之后，因此不能认定检查有效。
         return Verification(status="unverified" if changed else "no_changes")
+    checks: dict[str, bool] = {}
+    for item in records:
+        if item.started > max(edits) and _is_check(item):
+            checks.pop(item.command, None)
+            checks[item.command] = item.exit_code == 0
     if not checks:
         return Verification(status="unverified")
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
         return Verification(status="failed", check=failed[-1])
     return Verification(status="passed", check=list(checks)[-1])
+
+
+def _is_check(record: Record) -> bool:
+    """判断一次调用能否作为检查。
+
+    Args:
+        record: 有副作用的调用。
+
+    Returns:
+        执行了命令、有明确的结果，不是只读取内容，也没有掩盖失败时为 True。
+    """
+    if record.tool not in _COMMAND_TOOLS or record.exit_code is None or is_reading(record.command):
+        return False
+    return record.exit_code != 0 or not hides_failure(record.command)

@@ -14,6 +14,7 @@ up:
 
 # 改为运行编程 Agent 示例，模型地址等环境变量见 examples/coding/README.md
 coding-up: down
+    DEEPAGENTS_HOME="${DEEPAGENTS_HOME:-$HOME/.agentweft/dcode}" \
     AGENTWEFT_PLATFORM=examples.coding.local:platform \
     AGENTWEFT_INSTANCES=examples/coding/instances.toml \
     uv run --locked python -m tools.devstack up
@@ -71,8 +72,3 @@ performance base="main":
 # 故意改坏数据库函数，确认测试能发现
 mutation:
     uv run --locked python -m tools.mutation_check
-
-# 检查 dcode 编程 Worker 的独立环境：版本与 ACP 握手，不调用模型
-coding-check:
-    cd workers/coding && uv sync --locked
-    uv run --locked python -m tools.coding_check

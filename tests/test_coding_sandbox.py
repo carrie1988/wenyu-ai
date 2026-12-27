@@ -23,6 +23,12 @@ from examples.coding.processes import run_process
 from examples.coding.sandbox import FileUpdate, WorkspaceSandbox
 from tests.coding import unconfined
 
+# 最宽松的沙箱，用来区分“系统不允许启动沙箱”与“本示例的策略有问题”。
+_PERMISSIVE = {
+    "darwin": ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+    "linux": ["bwrap", "--ro-bind", "/", "/", "true"],
+}
+
 
 @pytest.fixture
 def boundary(tmp_path: Path) -> Boundary:
@@ -37,19 +43,25 @@ def boundary(tmp_path: Path) -> Boundary:
     base = tmp_path.resolve()
     workspace, private = base / "root" / "alice" / "app", base / "state" / "one" / "private"
     home, neighbour = base / "home", base / "root" / "bob" / "app"
+    profile = base / "profile"
+    memory, plugins, stranger = profile / "alice", profile / "plugins", profile / "bob"
     for directory in (workspace / ".git", private, home / ".ssh", neighbour):
         directory.mkdir(parents=True)
+    for directory in (memory, plugins, stranger):
+        directory.mkdir(parents=True)
+        (directory / "AGENTS.md").write_text("SECRET\n" if directory == stranger else "记忆\n")
     (workspace / "main.py").write_text("LIMIT = 1\n")
     (workspace / ".git" / "config").write_text("[core]\n")
     (workspace / ".env").write_text("SECRET=1\n")
     (home / ".ssh" / "id").write_text("SECRET\n")
     (neighbour / "code.py").write_text("SECRET\n")
     (base / "state" / "one" / "changes.json").write_text("SECRET\n")
-    return Boundary(workspace, private, (base / "root", base / "state"), home)
+    hidden = (base / "root", base / "state", profile)
+    return Boundary(workspace, private, memory, plugins, hidden, home)
 
 
 def _sandbox(boundary: Boundary) -> WorkspaceSandbox:
-    """创建使用系统沙箱的执行环境，不可用时跳过测试。
+    """创建使用系统沙箱的执行环境。只有系统不允许启动沙箱时才跳过，策略本身有问题则失败。
 
     Args:
         boundary: 沙箱边界。
@@ -60,10 +72,11 @@ def _sandbox(boundary: Boundary) -> WorkspaceSandbox:
     confine = system_confinement()
     if confine is None:
         pytest.skip("本机没有可用的系统沙箱")
+    if subprocess.run(_PERMISSIVE[sys.platform], capture_output=True, check=False).returncode:
+        pytest.skip("当前终端不能启动任何沙箱，通常因为它本身在沙箱中，请换用系统自带的终端")
     probe = confine(boundary, boundary.workspace, ["/bin/echo", "ok"])
-    result = subprocess.run(probe, capture_output=True, check=False)
-    if result.returncode != 0:
-        pytest.skip("当前终端本身在沙箱中，不能再启动沙箱")
+    result = subprocess.run(probe, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"沙箱策略不能使用: {result.stderr}"
     return WorkspaceSandbox(boundary, boundary.workspace, confine)
 
 
@@ -83,6 +96,8 @@ def _sandbox(boundary: Boundary) -> WorkspaceSandbox:
         "ln -s {root}/bob/app/code.py link && cat link",
         "cat {state}/one/changes.json",
         "echo x > {state}/one/changes.json",
+        "cat {profile}/bob/AGENTS.md",
+        "echo x > {profile}/plugins/AGENTS.md",
         "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), 3)\"",
         "python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 3)\"",
     ],
@@ -99,6 +114,7 @@ def test_confinement_blocks(boundary: Boundary, command: str) -> None:
                 home=boundary.home,
                 root=boundary.workspace.parents[1],
                 state=boundary.private.parents[1],
+                profile=boundary.memory.parent,
                 port=server.sockets[0].getsockname()[1],
             )
             result = await sandbox.aexecute(text, timeout=20)
@@ -110,6 +126,7 @@ def test_confinement_blocks(boundary: Boundary, command: str) -> None:
     assert (boundary.workspace / ".env").read_text() == "SECRET=1\n"
     assert (boundary.workspace / ".git" / "config").read_text() == "[core]\n"
     assert not (boundary.home / "escaped").exists()
+    assert (boundary.plugins / "AGENTS.md").read_text() == "记忆\n"
     assert (boundary.private.parent / "changes.json").read_text() == "SECRET\n"
 
 
@@ -125,6 +142,8 @@ def test_confinement_allows_normal_development(boundary: Boundary) -> None:
             "mktemp && echo x > $TMPDIR/a && mkdir -p $UV_CACHE_DIR",
             "python3 -c 'import tempfile; tempfile.TemporaryFile()'",
             "cat .git/config",
+            f"cat {boundary.memory}/AGENTS.md && echo x > {boundary.memory}/new",
+            f"cat {boundary.plugins}/AGENTS.md",
         ):
             result = await sandbox.aexecute(command, timeout=20)
             assert result.exit_code == 0, result.output
@@ -166,6 +185,7 @@ def test_bubblewrap_mounts_masks_last(boundary: Boundary) -> None:
         for part in (
             f"--tmpfs {workspace.parents[1]}",
             f"--bind {workspace} {workspace}",
+            f"--ro-bind {boundary.plugins} {boundary.plugins}",
             f"--ro-bind {workspace}/.git {workspace}/.git",
             f"--ro-bind /dev/null {workspace}/.env",
             "-- ls",
@@ -266,3 +286,13 @@ def test_large_output_can_be_read_back(boundary: Boundary) -> None:
         assert (full.content or b"").split()[24_999] == b"25000"
 
     asyncio.run(scenario())
+
+
+def test_reviewers_can_use_the_sandbox_from_threads(boundary: Boundary) -> None:
+    """dcode 的评审在线程中同步读写与执行，结果与异步调用相同。"""
+    sandbox = WorkspaceSandbox(boundary, boundary.workspace, unconfined)
+    path = str(boundary.workspace / "note.txt")
+    assert sandbox.upload_files([(path, b"one")])[0].error is None
+    assert sandbox.download_files([path])[0].content == b"one"
+    result = sandbox.execute("cat note.txt; exit 3")
+    assert (result.output, result.exit_code) == ("one", 3)

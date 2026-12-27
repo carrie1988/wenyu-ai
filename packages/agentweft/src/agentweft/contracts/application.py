@@ -79,7 +79,7 @@ class Application[In: BaseModel, Out: BaseModel]:
     permission: str
     input: type[In]
     output: type[Out]
-    handler: "Callable[[Run, In], Awaitable[Out]]"
+    handler: Callable[[Run, In], Awaitable[Out]]
     mode: Mode
     budget: Budget
     tools: tuple[Tool[Any, Any], ...] = ()

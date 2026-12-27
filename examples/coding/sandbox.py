@@ -1,5 +1,6 @@
 """执行环境：Agent 的全部文件操作与命令都在同一个沙箱内进行，不存在绕过沙箱的读写路径。"""
 
+import asyncio
 import base64
 import json
 from collections.abc import Sequence
@@ -109,7 +110,7 @@ class FileUpdate:
 
 
 class WorkspaceSandbox(BaseSandbox):
-    """在系统沙箱中执行命令与读写文件，供 Deep Agents 使用。只支持异步调用。
+    """在系统沙箱中执行命令与读写文件，供 dcode 使用。
 
     Attributes:
         boundary: 沙箱边界。
@@ -149,8 +150,9 @@ class WorkspaceSandbox(BaseSandbox):
         Raises:
             AgentWeftError: 沙箱无法启动。此时不得改为直接执行命令。
         """
-        for name in ("tmp", "cache", "output"):
-            (self.boundary.private / name).mkdir(mode=0o700, parents=True, exist_ok=True)
+        private = self.boundary.private
+        for path in (private / "tmp", private / "cache", private / "output", self.boundary.memory):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
         result = await self.aexecute("python3 -c 'print(1)'", timeout=30)
         if result.exit_code != 0:
             raise AgentWeftError(
@@ -288,48 +290,40 @@ class WorkspaceSandbox(BaseSandbox):
             self.confined(command), cwd=self.cwd, env=self.boundary.environment(), **options
         )
 
+    # 以下同步方法由 dcode 的评审工具在线程中调用，不能在事件循环中使用。
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        """不支持同步调用。
+        """`aexecute` 的同步版本。
 
         Args:
-            command: 未使用。
-            timeout: 未使用。
+            command: 命令文本。
+            timeout: 时限，单位秒。
 
         Returns:
-            不会返回。
-
-        Raises:
-            NotImplementedError: 始终抛出。
+            输出与退出码。
         """
-        raise NotImplementedError("只支持异步调用")
+        return asyncio.run(self.aexecute(command, timeout=timeout))
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        """不支持同步调用。
+        """`aupload_files` 的同步版本。
 
         Args:
-            files: 未使用。
+            files: 路径与内容。
 
         Returns:
-            不会返回。
-
-        Raises:
-            NotImplementedError: 始终抛出。
+            每个文件的结果。
         """
-        raise NotImplementedError("只支持异步调用")
+        return asyncio.run(self.aupload_files(files))
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        """不支持同步调用。
+        """`adownload_files` 的同步版本。
 
         Args:
-            paths: 未使用。
+            paths: 路径。
 
         Returns:
-            不会返回。
-
-        Raises:
-            NotImplementedError: 始终抛出。
+            每个文件的内容或错误。
         """
-        raise NotImplementedError("只支持异步调用")
+        return asyncio.run(self.adownload_files(paths))
 
 
 def _encoded(content: bytes | None) -> str | None:

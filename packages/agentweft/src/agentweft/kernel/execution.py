@@ -32,7 +32,7 @@ async def execute(scope: RunScope, data: BaseModel) -> BaseModel:
     try:
         async with asyncio.timeout(scope.caller.meter.remaining_s()):
             result: object = await _ungrouped(application.handler(scope, data))
-    except (AgentWeftError, LeaseLostError):
+    except AgentWeftError, LeaseLostError:
         raise
     except TimeoutError as error:
         raise timed_out(scope.caller.meter, f"应用 {application.name}") from error

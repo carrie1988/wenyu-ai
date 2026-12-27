@@ -44,6 +44,17 @@ def status_error(status: int, retry_after: str | None = None) -> AgentWeftError:
     )
 
 
+def overflow_error() -> AgentWeftError:
+    """创建内容过长的错误。
+
+    Returns:
+        框架错误。`__cause__` 应为 LangChain 的 `ContextOverflowError`，Agent 据此压缩历史后重试。
+    """
+    return AgentWeftError(
+        ErrorCode.INVALID_INPUT, "内容超出模型的上下文长度", phase=Phase.ADMISSION
+    )
+
+
 def transport_error(error: Exception, *, timed_out: bool) -> AgentWeftError:
     """把连接与超时问题转换成框架错误。
 

@@ -86,6 +86,22 @@ def creation(path: str, text: str) -> dict[str, JsonValue]:
     return {"operation": "create", "path": path, "new_text": text}
 
 
+def actions(wait: dict[str, Any]) -> list[dict[str, Any]]:
+    """列出一个等待项中的操作。
+
+    Args:
+        wait: 等待项。
+
+    Returns:
+        dcode 的审批含一项或多项操作，本示例的审批只有一项；提问以类型 `ask_user` 作为名称。
+    """
+    request = wait["detail"]["request"]
+    if request.get("type") == "ask_user":
+        return [{"name": "ask_user", "args": request}]
+    found: list[dict[str, Any]] = request.get("action_requests", [request])
+    return found
+
+
 class Coding:
     """一套独立的编程环境。
 
@@ -129,7 +145,7 @@ class Coding:
     @asynccontextmanager
     async def stack(
         self, dsn: Callable[[str], str], *, lease_s: float = 30.0
-    ) -> AsyncIterator["CodingStack"]:
+    ) -> AsyncIterator[CodingStack]:
         """启动完整的框架进程。
 
         Args:
@@ -152,13 +168,14 @@ class Coding:
         return [dict(item) for item in messages if item["role"] == "tool"]
 
     def asked(self) -> list[str]:
-        """列出模型最近一次请求中看到的用户要求。
+        """列出模型最近一次请求中看到的用户要求，不含 dcode 以用户身份加入的说明。
 
         Returns:
             用户消息。
         """
         messages: Any = self.model.requests[-1].messages
-        return [str(item["content"]) for item in messages if item["role"] == "user"]
+        texts = [str(item["content"]) for item in messages if item["role"] == "user"]
+        return [text for text in texts if not text.startswith("[SYSTEM]")]
 
 
 class CodingStack:
@@ -219,10 +236,22 @@ class CodingStack:
             waits: list[dict[str, Any]] = (await self.stack.wait("alice", run_id, "waiting"))[
                 "waits"
             ]
-            if waits and tool in ("", waits[0]["detail"]["request"]["name"]):
+            if waits and tool in ("", *(item["name"] for item in actions(waits[0]))):
                 return waits
             await asyncio.sleep(0.02)
         raise AssertionError(f"没有等到 {tool or '任何等待项'}")
+
+    async def approve(self, run_id: str, wait: dict[str, Any]) -> None:
+        """批准一个等待项中的全部操作。
+
+        Args:
+            run_id: 任务编号。
+            wait: 等待项。
+        """
+        decision: dict[str, Any] = {"type": "approve"}
+        if "action_requests" in wait["detail"]["request"]:
+            decision = {"decisions": [decision for _ in actions(wait)]}
+        (await self.answer(run_id, wait, **decision)).raise_for_status()
 
     async def answer(self, run_id: str, wait: dict[str, Any], **decision: Any) -> httpx2.Response:
         """处理一项审批或回答一个问题。
@@ -230,7 +259,7 @@ class CodingStack:
         Args:
             run_id: 任务编号。
             wait: 等待项。
-            decision: 决定。
+            decision: 回答，格式由提出中断的一方规定。
 
         Returns:
             接口响应。

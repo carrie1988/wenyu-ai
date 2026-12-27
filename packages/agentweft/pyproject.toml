@@ -3,7 +3,7 @@
 name = "AgentWeft"
 version = "0.1.0.dev0"
 description = "AgentWeft（问语·智纬）：企业 Agent 应用的契约、可恢复任务与受控写入框架"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 # 契约层只需要 pydantic，业务团队定义接口时不必安装执行引擎。
 dependencies = ["pydantic>=2.14,<3"]
 
@@ -25,6 +25,9 @@ runtime = [
 ]
 # 自主节点。上游标注为 Beta，只允许适配层导入。
 agents = ["deepagents==0.7.56"]
+# 编程 Agent。版本与 deepagents 互相锁定，必须一起升级，并先通过 tests/test_dcode.py。
+# 它会带入 Elastic 许可的 langgraph-api，只有 dcode 自带的终端界面需要；不使用时按仓库根的写法剔除。
+coding = ["deepagents-code==0.2.30"]
 # 测试夹具。pixeltable-pgserver 自带 PostgreSQL 16 可执行文件，不依赖 Docker。不进入线上镜像。
 testing = ["pixeltable-pgserver==0.7.2", "pytest>=9,<10"]
 

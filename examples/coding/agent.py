@@ -1,35 +1,34 @@
-"""编程 Agent：装配工具、沙箱与审批，执行一轮任务并给出报告。"""
+"""编程 Agent：用 dcode 执行一轮任务并给出报告，加上沙箱、审批规则、快照与完成证据。"""
 
-from collections.abc import Collection, Mapping, Sequence
-from pathlib import Path
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from deepagents import (
-    GeneralPurposeSubagentProfile,
-    HarnessProfile,
-    create_deep_agent,
-    register_harness_profile,
-)
-from deepagents.backends import CompositeBackend
+from deepagents_code.approval_mode import ApprovalMode
+from deepagents_code.auto_mode import mcp_tool_is_coherently_read_only
 from langchain.agents.middleware import (
+    AgentMiddleware,
     HumanInTheLoopMiddleware,
     InterruptOnConfig,
     ModelFallbackMiddleware,
     TodoListMiddleware,
 )
-from langchain_core.messages import AnyMessage, HumanMessage
-from langgraph.graph.state import CompiledStateGraph
+from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import RunnableConfig
 
 from agentweft.adapters.chat_model import kernel_model
-from agentweft.adapters.conversation import KernelTools, converse
-from agentweft.adapters.langgraph import FlowContext, checkpoints
+from agentweft.adapters.conversation import this_turn
+from agentweft.adapters.dcode import answer_schema, converse_with_dcode, dcode_agent
+from agentweft.adapters.dcode_hosting import Workplace
+from agentweft.adapters.resuming import Interrupts
 from agentweft.contracts import (
     AgentWeftError,
     Application,
     Budget,
     ErrorCode,
     Mode,
+    ModelRole,
     Phase,
     Run,
 )
@@ -38,6 +37,7 @@ from examples.coding.contracts import (
     CODER,
     FALLBACK,
     Approvals,
+    Grade,
     Report,
     Settings,
     Task,
@@ -45,21 +45,25 @@ from examples.coding.contracts import (
     UndoRequest,
 )
 from examples.coding.editing import EDIT_FILES, FileEditing
-from examples.coding.prompts import instructions
+from examples.coding.prompts import Project, instructions
 from examples.coding.sandbox import WorkspaceSandbox
-from examples.coding.supervision import Activity, Once
+from examples.coding.supervision import Activity, Ledger
 from examples.coding.tools import (
-    ASK_USER,
     RUN_ON_HOST,
+    McpTools,
     host_command_tool,
     mcp_tools,
-    question_tool,
+    web_tools,
 )
-from examples.coding.verification import executed, verify
-from examples.coding.workspace import Journal, Workspace, subdirectory
+from examples.coding.verification import EDITING, commands, verify
+from examples.coding.workspace import (
+    Journal,
+    Workspace,
+    assistant_id,
+    refuse_links_outside,
+    subdirectory,
+)
 
-# Deep Agents 的配置名称。
-_HARNESS = "agentweft-coding"
 # 单次执行最多经过的步数。中间件也计入步数，因此远大于模型调用次数；实际用量由预算限制。
 _MAX_STEPS = 2_000
 # 改用备用模型的条件：主模型还没有输出内容就失败。
@@ -71,16 +75,13 @@ _MODEL_FAILURES = frozenset(
         ErrorCode.UPSTREAM_TIMEOUT,
     }
 )
-
-register_harness_profile(
-    _HARNESS,
-    HarnessProfile(
-        # 由 edit_files 代替，它能一次修改多个文件，并在审批时展示差异。
-        excluded_tools=frozenset({"write_file", "edit_file", "delete"}),
-        # 子 Agent 不会继承审批设置，因此关闭。
-        general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-    ),
-)
+# 每种审批方式下自动批准的 dcode 工具。`REVIEW` 由 dcode 的分类器决定。
+_AUTOMATIC: dict[Approvals, frozenset[str]] = {
+    Approvals.ASK: frozenset(),
+    Approvals.EDITS: EDITING | {"task"},
+    Approvals.AUTO: EDITING | {"task", "execute"},
+    Approvals.REVIEW: frozenset(),
+}
 
 
 class CodingAgent:
@@ -123,110 +124,210 @@ class CodingAgent:
         sandbox = WorkspaceSandbox(
             workspace.boundary, cwd, self.confine, settings.command_timeout_s
         )
-        journal = Journal(workspace, run_id)
+        journal, ledger = (
+            Journal(workspace, run_id),
+            Ledger(workspace.run_directory(run_id) / "calls"),
+        )
         async with workspace.locked():
             workspace.discard_expired()
             await sandbox.prepare()
-            async with journal.recorded(), mcp_tools(settings.mcp, sandbox) as remote:
-                agent = await _build(run, task, settings, sandbox, workspace, remote)
-                state = await converse(
-                    run, agent, task.text, continues=task.continues, max_steps=_MAX_STEPS
-                )
+            async with journal.recorded():
+                reply, grade = await _Turn(run, task, settings, workspace, sandbox, ledger).play()
             changed = await journal.changes()
-        messages = _this_turn(state["messages"])
         return Report(
-            reply=messages[-1].text,
+            reply=reply,
             changed=changed,
-            commands=[item for item in executed(messages) if item],
-            verification=verify(messages, changed=bool(changed)),
+            commands=commands(ledger.records()),
+            verification=verify(ledger.records(), workspace.path, changed=bool(changed)),
+            grade=grade,
         )
 
 
-async def _build(
-    run: Run,
-    task: Task,
-    settings: Settings,
-    sandbox: WorkspaceSandbox,
-    workspace: Workspace,
-    remote: Mapping[str, Any],
-) -> CompiledStateGraph[Any, Any, Any, Any]:
-    """装配 Agent。
+@dataclass(frozen=True, slots=True)
+class _Turn:
+    """用 dcode 对话一轮。
 
-    Args:
+    Attributes:
         run: 运行接口。
         task: 任务。
         settings: 实例参数。
-        sandbox: 执行环境。
         workspace: 工作区。
-        remote: MCP 工具。
-
-    Returns:
-        可以执行的 Agent。
+        sandbox: 执行环境。
+        ledger: 有副作用的调用的记录。
     """
-    records = workspace.run_directory(_run_id(run))
-    skills = [workspace.path / name for name in settings.skills]
-    editing = FileEditing(sandbox, records / "reviews")
-    trusted = {
-        f"{name}_{tool}" for name, server in settings.mcp.items() for tool in server.trusted_tools
-    }
-    model, fallback = (
-        kernel_model(run, role, _HARNESS, narrated=True, context_tokens=settings.context_tokens)
-        for role in (CODER, FALLBACK)
-    )
-    return create_deep_agent(
-        model=model,
-        tools=[
-            host_command_tool(sandbox.cwd, settings.command_timeout_s),
-            question_tool(),
-            *remote.values(),
-        ],
-        system_prompt=await instructions(sandbox),
-        skills=[str(path) for path in skills if path.is_dir()] or None,
-        backend=CompositeBackend(
-            default=sandbox, routes={}, artifacts_root=str(_output(workspace, _run_id(run)))
-        ),
-        # 靠前的在外层：先算差异，再审批，再登记执行，最后计入预算并通知用户。
-        middleware=[
+
+    run: Run
+    task: Task
+    settings: Settings
+    workspace: Workspace
+    sandbox: WorkspaceSandbox
+    ledger: Ledger
+
+    async def play(self) -> tuple[str, Grade | None]:
+        """装配 Agent 并对话。
+
+        Returns:
+            答复与评审结论。
+        """
+        # dcode 直接在本进程中读写这几处，不经过沙箱。
+        refuse_links_outside(self.workspace.boundary.memory, "AGENTS.md", "agents")
+        refuse_links_outside(self.workspace.path, ".deepagents/agents")
+        run_id = _run_id(self.run)
+        output = self.workspace.boundary.private / "output" / str(run_id)
+        file = self.workspace.run_directory(run_id) / "mcp.json"
+        async with (
+            mcp_tools(self.settings.mcp, self.sandbox, file) as remote,
+            dcode_agent(
+                self.run,
+                self._model(CODER),
+                assistant_id(self.run.principal.subject_id),
+                workplace=Workplace(self.sandbox, output),
+                middleware=self._middleware(),
+                **self._building(remote),
+            ) as (agent, _),
+        ):
+            reviewed = self.task.approvals is Approvals.REVIEW
+            state = await converse_with_dcode(
+                self.run,
+                agent,
+                self.task.text,
+                mode=ApprovalMode.AUTO if reviewed else ApprovalMode.MANUAL,
+                interrupts=Interrupts(approve(self._automatic()), answer_schema),
+                state={"rubric": self.task.rubric},
+                continues=self.task.continues,
+                max_steps=_MAX_STEPS,
+            )
+            thread: RunnableConfig = {"configurable": {"thread_id": str(run_id)}}
+            saved = (await agent.aget_state(thread)).values if self.task.rubric else {}
+        return this_turn(self.run, state)[-1].text, _grade(saved)
+
+    def _model(self, role: ModelRole) -> BaseChatModel:
+        """连接一个模型。
+
+        Args:
+            role: 模型角色。
+
+        Returns:
+            经由框架调用的模型。
+        """
+        return kernel_model(
+            self.run, role, narrated=True, context_tokens=self.settings.context_tokens
+        )
+
+    def _building(self, remote: McpTools) -> dict[str, Any]:
+        """得出传给 dcode 的参数，它的各项功能都开启。
+
+        Args:
+            remote: MCP 工具。
+
+        Returns:
+            `create_cli_agent` 的参数。
+        """
+        cwd, web = self.sandbox.cwd, web_tools()
+        reading = [*web, *filter(mcp_tool_is_coherently_read_only, remote.tools)]
+        return {
+            "cwd": cwd,
+            "project_context": Project(cwd, self.workspace.path),
+            "system_prompt": instructions(cwd, search=len(web) > 1),
+            "tools": [
+                host_command_tool(cwd, self.settings.command_timeout_s),
+                *web,
+                *remote.tools,
+            ],
+            "mcp_tools": remote.tools,
+            "mcp_server_info": remote.servers,
+            "goal_criteria_tools": reading,
+            "rubric_grader_tools": reading,
+            "enable_interpreter": True,
+            "auto_mode_enabled": self.task.approvals is Approvals.REVIEW,
+            **self.settings.dcode,
+        }
+
+    def _middleware(self) -> list[AgentMiddleware[Any, Any, Any]]:
+        """得出加在主 Agent 与每个子 Agent 上的中间件。
+
+        Returns:
+            中间件，靠前的在外层：先算差异，再审批，再登记执行，最后通知用户。
+        """
+        records = self.workspace.run_directory(_run_id(self.run))
+        editing = FileEditing(self.sandbox, records / "reviews")
+        rules = {RUN_ON_HOST: InterruptOnConfig(allowed_decisions=["approve", "edit", "reject"])}
+        if self.task.approvals is Approvals.ASK:
+            rules[EDIT_FILES] = InterruptOnConfig(
+                allowed_decisions=["approve", "reject"], description=editing.describe
+            )
+        return [
             editing,
-            HumanInTheLoopMiddleware(
-                approval_rules(task.approvals, editing, remote.keys() - trusted),
-                interrupt_mode="per_call",
-            ),
-            Once(records / "started"),
-            KernelTools(run),
-            Activity(run, editing.describe),
-            ModelFallbackMiddleware(fallback, fallback_on=_can_switch_model),
+            _ReviewEachCall({**rules}, interrupt_mode="per_call"),
+            self.ledger,
+            Activity(self.run, {EDIT_FILES: editing.describe}),
+            ModelFallbackMiddleware(self._model(FALLBACK), fallback_on=_can_switch_model),
             TodoListMiddleware(),
-        ],
-        context_schema=FlowContext,
-        checkpointer=checkpoints(run),
-    )
+        ]
+
+    def _automatic(self) -> frozenset[str]:
+        """列出自动批准的工具。
+
+        Returns:
+            工具名，包括运维列为可信的 MCP 工具。
+        """
+        trusted = {
+            f"{name}_{tool}"
+            for name, server in self.settings.mcp.items()
+            for tool in server.trusted_tools
+        }
+        return _AUTOMATIC[self.task.approvals] | trusted
 
 
-def approval_rules(
-    mode: Approvals, editing: FileEditing, remote: Collection[str]
-) -> dict[str, bool | InterruptOnConfig]:
-    """列出需要用户处理的工具，以及用户可以怎样处理。
+class _ReviewEachCall(HumanInTheLoopMiddleware[Any, Any, Any]):
+    """逐次审批本示例自己的工具。名称与 dcode 的审批中间件不同，两者才能同时使用。"""
+
+    # 中间件名称。
+    name = "ReviewEachCall"
+
+
+def _grade(state: Mapping[str, Any]) -> Grade | None:
+    """取得最近一次评审的结论。dcode 只把它保存在检查点中，不随最终状态返回。
 
     Args:
-        mode: 审批方式。
-        editing: 修改文件的工具，用来生成差异。
-        remote: 需要审批的 MCP 工具。
+        state: 检查点中的完整状态。
 
     Returns:
-        工具名与审批设置。拒绝时的说明会告诉模型。
+        结论；没有评审时为 None。
     """
-    command = InterruptOnConfig(allowed_decisions=["approve", "edit", "reject"])
-    rules: dict[str, bool | InterruptOnConfig] = dict.fromkeys(remote, command)
-    rules[RUN_ON_HOST] = command
-    rules[ASK_USER] = InterruptOnConfig(allowed_decisions=["respond"])
-    if mode is not Approvals.AUTO:
-        rules["execute"] = command
-    if mode is Approvals.ASK:
-        rules[EDIT_FILES] = InterruptOnConfig(
-            allowed_decisions=["approve", "reject"], description=editing.describe
-        )
-    return rules
+    evaluations = state.get("_rubric_evaluations")
+    if not evaluations:
+        return None
+    last = evaluations[-1]
+    gaps = [f"{item['name']}：{item['gap']}" for item in last["criteria"] if not item["passed"]]
+    return Grade(result=last["result"], explanation=last["explanation"], gaps=gaps)
+
+
+def approve(names: Collection[str]) -> Callable[[Any], Any]:
+    """按工具名自动批准 dcode 的审批请求。
+
+    Args:
+        names: 可以自动批准的工具名。
+
+    Returns:
+        由请求得出回答的函数。同时提出的操作必须一起回答，有一项不能自动批准就全部交给用户。
+    """
+
+    def decide(request: Any) -> Any:
+        """回答一次请求。
+
+        Args:
+            request: 中断的内容。
+
+        Returns:
+            全部批准；需要用户处理时为 None。
+        """
+        actions = request.get("action_requests") if isinstance(request, Mapping) else None
+        if not actions or any(item["name"] not in names for item in actions):
+            return None
+        return {"decisions": [{"type": "approve"} for _ in actions]}
+
+    return decide
 
 
 def _can_switch_model(error: Exception) -> bool:
@@ -260,32 +361,6 @@ def _run_id(run: Run) -> UUID:
     if run.run_id is None:
         raise RuntimeError("编程 Agent 只能作为长任务执行")
     return run.run_id
-
-
-def _output(workspace: Workspace, run_id: UUID) -> Path:
-    """保存命令完整输出与历史摘要的目录，在沙箱内可以读写。
-
-    Args:
-        workspace: 工作区。
-        run_id: 任务编号。
-
-    Returns:
-        目录。
-    """
-    return workspace.boundary.private / "output" / str(run_id)
-
-
-def _this_turn(messages: Sequence[AnyMessage]) -> Sequence[AnyMessage]:
-    """取出本轮的消息。
-
-    Args:
-        messages: 全部消息。
-
-    Returns:
-        从用户最后一次要求开始的消息。
-    """
-    start = max(index for index, item in enumerate(messages) if isinstance(item, HumanMessage))
-    return messages[start:]
 
 
 async def undo(run: Run, request: UndoRequest) -> UndoReport:

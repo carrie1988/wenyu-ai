@@ -303,7 +303,7 @@ class RecordingModel(GenericFakeChatModel):
 
     provider: str
 
-    def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> "RecordingModel":
+    def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> RecordingModel:
         """记录工具名称。
 
         Args:

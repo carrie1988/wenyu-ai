@@ -108,16 +108,25 @@ class Boundary:
     Attributes:
         workspace: 工作区，可读写；其中的 `.git` 只读。
         private: 私有目录，可读写，存放临时文件、缓存与命令输出。
-        hidden: 除工作区与私有目录外都不可见的目录：其他用户的工作区与本应用的状态。
+        memory: 用户的记忆、Skill 与子 Agent 目录，可读写。
+        plugins: 运维安装的 dcode 插件，只读。
+        hidden: 除以上几处外都不可见的目录：其他用户的工作区与记忆，以及本应用的状态。
         home: 用户目录，用来确定凭据的位置。
         loopback: 是否允许访问本机端口，只影响 macOS。
     """
 
     workspace: Path
     private: Path
+    memory: Path
+    plugins: Path
     hidden: tuple[Path, ...]
     home: Path
     loopback: bool = False
+
+    @property
+    def writable(self) -> tuple[Path, ...]:
+        """可以读写的目录。"""
+        return self.workspace, self.private, self.memory
 
     @property
     def credentials(self) -> tuple[Path, ...]:
@@ -203,10 +212,10 @@ def seatbelt(boundary: Boundary, cwd: Path, command: Sequence[str]) -> list[str]
         return " ".join(f'(subpath (param "{name}"))' for name in names)
 
     temporary = Path(os.confstr(_DARWIN_USER_TEMP_DIR) or boundary.private).resolve()
-    own = f"(require-any {subpaths(boundary.workspace, boundary.private)})"
+    visible = f"(require-any {subpaths(*boundary.writable, boundary.plugins)})"
     rules = [
         *_SEATBELT_BASE,
-        f"(allow file-write* {subpaths(boundary.workspace, boundary.private, temporary)})",
+        f"(allow file-write* {subpaths(*boundary.writable, temporary)})",
         f"(allow network* (local unix-socket {subpaths(boundary.private)}))",
         f"(allow network* (remote unix-socket {subpaths(boundary.private)}))",
     ]
@@ -219,7 +228,7 @@ def seatbelt(boundary: Boundary, cwd: Path, command: Sequence[str]) -> list[str]
         f"(deny file-write* {subpaths(boundary.workspace / '.git')})",
         # 属性仍可查询，否则程序逐级解析工作区路径时会失败；目录内容与文件内容不可读。
         "(deny file-read-data file-read-xattr file-write*"
-        f" (require-all (require-any {subpaths(*boundary.hidden)}) (require-not {own})))",
+        f" (require-all (require-any {subpaths(*boundary.hidden)}) (require-not {visible})))",
         f"(deny file-read* file-write* {subpaths(*boundary.credentials)})",
         _SEATBELT_ENV_FILES,
     ]
@@ -250,8 +259,10 @@ def bubblewrap(boundary: Boundary, cwd: Path, command: Sequence[str]) -> list[st
     for path in (*system, *boundary.hidden):
         if path.is_dir() and not path.is_symlink():
             arguments += ["--tmpfs", str(path)]
-    for path in (boundary.workspace, boundary.private):
+    for path in boundary.writable:
         arguments += ["--bind", str(path), str(path)]
+    if boundary.plugins.is_dir():
+        arguments += ["--ro-bind", str(boundary.plugins), str(boundary.plugins)]
     if (git := boundary.workspace / ".git").exists():
         arguments += ["--ro-bind", str(git), str(git)]
     for path in (*boundary.credentials, *_env_files(boundary.workspace)):

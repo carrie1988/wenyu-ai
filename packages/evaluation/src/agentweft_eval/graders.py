@@ -79,7 +79,7 @@ class RuleGrader:
         rule: 判定函数；返回 None 表示不能判定。
     """
 
-    def __init__(self, grader_id: str, version: str, rule: "Rule") -> None:
+    def __init__(self, grader_id: str, version: str, rule: Rule) -> None:
         """绑定判定函数。
 
         Args:

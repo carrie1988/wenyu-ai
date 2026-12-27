@@ -1,5 +1,6 @@
 """本仓库测试共用的夹具。"""
 
+import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,6 +10,11 @@ import pytest
 from agentweft.testing.postgres import LocalPostgres, temporary
 from tests.kernel import Kernel
 from tests.telemetry import Observed
+
+# dcode 在导入时读取这个位置，测试不能使用开发者自己的记忆与配置。
+_dcode_home = tempfile.TemporaryDirectory(prefix="aw-dcode-")
+# 必须在任何测试导入 dcode 之前设置。
+os.environ["DEEPAGENTS_HOME"] = os.path.realpath(_dcode_home.name)
 
 # 框架提供的临时数据库夹具，应用的测试也这样启用。
 pytest_plugins = ["agentweft.testing.fixtures"]

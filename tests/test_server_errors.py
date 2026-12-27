@@ -1,11 +1,11 @@
 """接口遇到意外错误与越界内容时，仍返回统一的错误正文，不会一直等待或泄露细节。"""
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from agentweft.contracts import Mode, Run
+from agentweft.contracts import AgentWeftError, ErrorCode, Mode, Phase, Run
 from tests.small import Dsn, Text, application, running
 from tests.telemetry import Observed
 
@@ -38,6 +38,42 @@ async def _await_cancelled(run: Run, data: Text) -> Text:
     child.cancel()
     await child
     return data
+
+
+async def _refused_in_group(run: Run, data: Text) -> Text:
+    """在嵌套的任务组中被拒绝，Python 会把原因包装成异常组。
+
+    Args:
+        run: 运行接口。
+        data: 输入。
+
+    Returns:
+        不会返回。
+
+    Raises:
+        AgentWeftError: 模拟业务拒绝。
+    """
+
+    async def refuse() -> None:
+        """拒绝本次请求。"""
+        raise AgentWeftError(ErrorCode.FORBIDDEN, "没有权限查看", phase=Phase.ADMISSION)
+
+    async with asyncio.TaskGroup(), asyncio.TaskGroup() as group:
+        group.create_task(refuse())
+    return data
+
+
+async def _undeclared_result(run: Run, data: Text) -> Text:
+    """返回与声明不符的类型，类型检查被业务代码绕过时会发生。
+
+    Args:
+        run: 运行接口。
+        data: 输入。
+
+    Returns:
+        不是声明的类型。
+    """
+    return cast(Text, {"text": data.text})
 
 
 def test_unexpected_error_uses_the_common_format(
@@ -88,6 +124,26 @@ def test_waiting_for_a_cancelled_child_is_reported(dsn: Dsn) -> None:
             assert "event: run.failed" in streamed.text
             done = await stack.wait("alice", await stack.start("alice", "long", {}), "failed")
             assert "CancelledError" in done["error"]["message"]
+
+    asyncio.run(scenario())
+
+
+def test_cause_is_found_inside_task_groups_and_wrong_results_are_refused(dsn: Dsn) -> None:
+    """业务代码使用任务组时错误码仍是真正的原因；返回类型与声明不符时明确指出。"""
+    applications = (
+        application("grouped", _refused_in_group, Mode.INLINE),
+        application("undeclared", _undeclared_result, Mode.INLINE),
+    )
+
+    async def scenario() -> None:
+        """各执行一次。"""
+        async with running(dsn, *applications) as stack, stack.client("alice") as client:
+            refused = await client.post("/v1/apps/grouped/invoke", json={"input": {}})
+            assert refused.json()["error"]["code"] == "forbidden"
+            assert refused.json()["error"]["message"] == "没有权限查看"
+            wrong = await client.post("/v1/apps/undeclared/invoke", json={"input": {}})
+            assert wrong.json()["error"]["code"] == "internal"
+            assert "返回了 dict，声明的输出是 Text" in wrong.json()["error"]["message"]
 
     asyncio.run(scenario())
 

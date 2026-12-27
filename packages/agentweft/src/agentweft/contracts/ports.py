@@ -74,7 +74,7 @@ class ModelRequest:
         output_schema: 期望输出的 JSON Schema；None 表示自由文本。
         tools: 可供模型调用的工具定义。
         tool_required: 是否必须调用至少一个工具；False 表示由模型决定。
-        options: 实例绑定中的附加参数，原样交给客户端。
+        options: 实例绑定与 Agent 给出的附加参数，原样交给客户端。
         timeout_s: 本次调用的时限，单位秒。
     """
 
@@ -98,12 +98,16 @@ class ModelReply:
         tool_calls: 要求调用的工具；流式时只在最后一段给出，内容完整。
         input_tokens: 输入令牌；流式时只在最后一段给出。模型服务没有报告时为 None，不得填 0。
         output_tokens: 输出令牌；规则同上。
+        finish_reason: 服务给出的停止原因，例如 `length` 表示达到输出上限；流式时在最后一段给出。
+        reasoning: 推理内容；流式时在最后一段给出全文。
     """
 
     text: str = ""
     tool_calls: tuple[ToolCallRequest, ...] = ()
     input_tokens: int | None = None
     output_tokens: int | None = None
+    finish_reason: str | None = None
+    reasoning: str = ""
 
 
 class ModelClient(Protocol):

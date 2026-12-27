@@ -83,6 +83,6 @@ async def ready(backend: CurrentBackend) -> dict[str, str]:
     try:
         async with asyncio.timeout(2):
             await backend.database.call("SELECT 1")
-    except (TimeoutError, DatabaseUnavailableError):
+    except TimeoutError, DatabaseUnavailableError:
         return {"status": "ok", "database": "unavailable"}
     return {"status": "ok", "database": "ok"}

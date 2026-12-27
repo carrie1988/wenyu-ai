@@ -11,6 +11,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from agentweft.contracts import (
     AgentWeftError,
     ErrorCode,
+    ModelClient,
     ModelReply,
     ModelRequest,
     ModelRole,
@@ -71,12 +72,15 @@ class ModelCalls:
         self.gates = gates
         self.telemetry = telemetry
 
-    async def complete(self, caller: Caller, prompt: Prompt) -> ModelReply:
+    async def complete(
+        self, caller: Caller, prompt: Prompt, client: ModelClient | None = None
+    ) -> ModelReply:
         """调用一次模型，等待完整回复。
 
         Args:
             caller: 调用方。
             prompt: 调用内容。
+            client: 实际发起调用的客户端，由适配层给出；None 表示使用实例绑定的模型服务。
 
         Returns:
             完整回复。
@@ -89,7 +93,7 @@ class ModelCalls:
             async with self.gates.enter(f"model:{source.ref}", source.max_concurrency):
                 try:
                     async with asyncio.timeout(request.timeout_s):
-                        reply = await source.client.complete(request)
+                        reply = await (client or source.client).complete(request)
                 except AgentWeftError:
                     raise
                 except Exception as error:
@@ -97,12 +101,15 @@ class ModelCalls:
             self._record(caller, request.model, reply, span)
             return reply
 
-    async def stream(self, caller: Caller, prompt: Prompt) -> AsyncGenerator[ModelReply]:
+    async def stream(
+        self, caller: Caller, prompt: Prompt, client: ModelClient | None = None
+    ) -> AsyncGenerator[ModelReply]:
         """调用一次模型，逐段返回回复。
 
         Args:
             caller: 调用方。
             prompt: 调用内容。
+            client: 实际发起调用的客户端，由适配层给出；None 表示使用实例绑定的模型服务。
 
         Yields:
             回复片段；工具调用与用量在最后一段。
@@ -118,7 +125,7 @@ class ModelCalls:
         )
         gate = self.gates.enter(f"model:{source.ref}", source.max_concurrency)
         with observed as span:
-            async with gate, aclosing(source.client.stream(request)) as pieces:
+            async with gate, aclosing((client or source.client).stream(request)) as pieces:
                 while piece := await _next_piece(caller, request, pieces, begun=bool(last)):
                     # 用量在最后一段。先记为“没有报告”，中途失败或调用方提前结束时才不会漏记。
                     caller.meter.unreported_calls += last is None

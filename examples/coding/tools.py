@@ -1,24 +1,26 @@
-"""需要用户参与的工具，以及 MCP 工具。"""
+"""dcode 自带工具之外的工具：沙箱外的命令、网页读取与搜索，以及 MCP 工具。"""
 
+import json
 import os
 from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
-from langchain_core.tools import BaseTool, StructuredTool
-from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_mcp_adapters.sessions import StdioConnection, StreamableHttpConnection
-from langchain_mcp_adapters.tools import load_mcp_tools
-from pydantic import Field
+from deepagents_code.mcp_tools import MCPServerInfo, get_mcp_tools
+from deepagents_code.tools import create_web_search_tool, fetch_url
+from langchain_core.tools import BaseTool, StructuredTool, tool
+from pydantic import Field, JsonValue
 
 from examples.coding.confinement import host_environment
 from examples.coding.contracts import McpServer
 from examples.coding.processes import SHELL, run_process
 from examples.coding.sandbox import WorkspaceSandbox
+from examples.coding.workspace import replace_file
 
-# 在沙箱外执行命令与向用户提问的工具名。
-RUN_ON_HOST, ASK_USER = "run_on_host", "ask_user"
+# 在沙箱外执行命令的工具名。
+RUN_ON_HOST = "run_on_host"
 
 
 def host_command_tool(cwd: Path, timeout_s: float) -> BaseTool:
@@ -57,63 +59,58 @@ def host_command_tool(cwd: Path, timeout_s: float) -> BaseTool:
     )
 
 
-def question_tool() -> BaseTool:
-    """创建向用户提问的工具。
+def web_tools() -> list[BaseTool]:
+    """创建 dcode 的联网工具。它们在本进程中执行，不能访问内网地址，默认需要审批。
 
     Returns:
-        工具。它不会真正执行：审批中间件把用户的回答作为工具结果。
+        读取网页的工具；设置了环境变量 `TAVILY_API_KEY` 时还有搜索工具。
+    """
+    key = os.environ.get("TAVILY_API_KEY")
+    return [tool(fetch_url), *([create_web_search_tool(key)] if key else [])]
+
+
+@dataclass(frozen=True, slots=True)
+class McpTools:
+    """已经连接的 MCP 工具。
+
+    Attributes:
+        tools: 工具，名称带有服务名前缀。
+        servers: 各个服务的状态，dcode 据此告诉模型哪些服务不可用。
     """
 
-    async def ask_user(
-        question: Annotated[str, Field(description="问题")],
-        options: Annotated[list[str], Field(description="可供选择的回答，可以为空")],
-    ) -> str:
-        """向用户提问并等待回答。只在缺少用户才知道的信息时使用。
-
-        Args:
-            question: 问题。
-            options: 可供选择的回答。
-
-        Returns:
-            不会返回。
-
-        Raises:
-            RuntimeError: 始终抛出。
-        """
-        raise RuntimeError("提问必须经过审批中间件")
-
-    return StructuredTool.from_function(coroutine=ask_user, name=ASK_USER)
+    tools: list[BaseTool] = field(default_factory=list)
+    servers: list[MCPServerInfo] = field(default_factory=list)
 
 
 @asynccontextmanager
 async def mcp_tools(
-    servers: Mapping[str, McpServer], sandbox: WorkspaceSandbox
-) -> AsyncIterator[dict[str, BaseTool]]:
-    """连接 MCP 工具服务，执行期间保持连接。
+    servers: Mapping[str, McpServer], sandbox: WorkspaceSandbox, file: Path
+) -> AsyncIterator[McpTools]:
+    """用 dcode 连接 MCP 服务，执行期间保持连接。一个服务连接失败不影响其他服务。
 
     Args:
         servers: 名称与配置。
         sandbox: 执行环境，用来启动不需要联网的服务。
+        file: 保存连接参数的位置，不含密钥。
 
     Yields:
-        工具名与工具，名称带有服务名前缀。
+        工具与服务状态。
     """
-    client = MultiServerMCPClient(
-        {name: _connection(server, sandbox) for name, server in servers.items()}
-    )
-    tools: dict[str, BaseTool] = {}
-    async with AsyncExitStack() as opened:
-        for name in servers:
-            session = await opened.enter_async_context(client.session(name))
-            for tool in await load_mcp_tools(session, server_name=name, tool_name_prefix=True):
-                tools[tool.name] = tool
-        yield tools
+    if not servers:
+        yield McpTools()
+        return
+    connections = {name: _connection(server, sandbox) for name, server in servers.items()}
+    replace_file(file, json.dumps({"mcpServers": connections}))
+    tools, manager, found = await get_mcp_tools(str(file))
+    try:
+        yield McpTools(tools, found)
+    finally:
+        if manager:
+            await manager.cleanup()
 
 
-def _connection(
-    server: McpServer, sandbox: WorkspaceSandbox
-) -> StdioConnection | StreamableHttpConnection:
-    """生成连接参数。
+def _connection(server: McpServer, sandbox: WorkspaceSandbox) -> dict[str, JsonValue]:
+    """生成 dcode 使用的连接参数，本机服务只能看到允许的环境变量。
 
     Args:
         server: 配置。
@@ -122,17 +119,16 @@ def _connection(
     Returns:
         连接参数。
     """
-    if server.url:
-        return StreamableHttpConnection(transport="streamable_http", url=server.url)
-    command: list[str] = server.command
-    environment: dict[str, Any] = host_environment()
+    given: dict[str, Any] = server.connection
+    if "command" not in given:
+        return given
+    command, environment = [given["command"], *given.get("args", [])], host_environment()
     if server.sandboxed:
         command, environment = sandbox.confined(command), sandbox.boundary.environment()
-    secrets = {name: os.environ[name] for name in server.env if name in os.environ}
-    return StdioConnection(
-        transport="stdio",
-        command=command[0],
-        args=command[1:],
-        env=environment | secrets,
-        cwd=sandbox.cwd,
-    )
+    return {
+        "cwd": str(sandbox.cwd),
+        **given,
+        "command": command[0],
+        "args": command[1:],
+        "env": environment | given.get("env", {}),
+    }

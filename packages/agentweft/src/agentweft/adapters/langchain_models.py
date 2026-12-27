@@ -6,11 +6,13 @@ from contextlib import contextmanager
 from typing import Any
 
 import httpx2
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import AIMessage, AIMessageChunk, convert_to_messages
+from langchain_core.messages.ai import UsageMetadata
 from langchain_core.runnables import Runnable
 
-from agentweft.adapters.http import status_error, transport_error
+from agentweft.adapters.http import overflow_error, status_error, transport_error
 from agentweft.contracts import (
     AgentWeftError,
     ErrorCode,
@@ -48,7 +50,7 @@ class LangChainModel:
         Raises:
             AgentWeftError: 连接失败、服务报错或返回格式不符。
         """
-        with _translated():
+        with translated():
             message = await self._model(request).ainvoke(_messages(request))
             return _reply(message, message.text)
 
@@ -65,7 +67,7 @@ class LangChainModel:
             AgentWeftError: 连接失败、服务报错或返回格式不符。
         """
         whole: AIMessageChunk | None = None
-        with _translated():
+        with translated():
             async for piece in self._model(request).astream(_messages(request)):
                 if not isinstance(piece, AIMessageChunk):
                     raise TypeError("模型没有返回流式片段")
@@ -128,13 +130,34 @@ def _reply(message: AIMessage, text: str) -> ModelReply:
         ToolCallRequest(item["id"] or "", item["name"] or "", item["args"] or "")
         for item in message.invalid_tool_calls
     ]
-    usage = message.usage_metadata
-    counted = (usage["input_tokens"], usage["output_tokens"]) if usage else (None, None)
-    return ModelReply(text, (*valid, *invalid), *counted)
+    details = message.response_metadata
+    return ModelReply(
+        text,
+        (*valid, *invalid),
+        *counted(message.usage_metadata),
+        finish_reason=details.get("finish_reason") or details.get("stop_reason"),
+        reasoning="".join(
+            item.get("reasoning", "")
+            for item in message.content_blocks
+            if item["type"] == "reasoning"
+        ),
+    )
+
+
+def counted(usage: UsageMetadata | None) -> tuple[int | None, int | None]:
+    """取出用量。
+
+    Args:
+        usage: LangChain 的用量；None 表示服务没有报告。
+
+    Returns:
+        输入与输出令牌。
+    """
+    return (usage["input_tokens"], usage["output_tokens"]) if usage else (None, None)
 
 
 @contextmanager
-def _translated() -> Iterator[None]:
+def translated() -> Iterator[None]:
     """把各家 SDK 的异常转换成框架错误，说明中不包含服务返回的正文。
 
     Yields:
@@ -145,6 +168,11 @@ def _translated() -> Iterator[None]:
     """
     try:
         yield
+    except AgentWeftError:
+        # 由框架的模型服务抛出，已经带有准确的错误码。
+        raise
+    except ContextOverflowError as error:
+        raise overflow_error() from error
     except Exception as error:
         status = getattr(error, "status_code", None)
         if isinstance(status, int):
