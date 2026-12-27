@@ -1,0 +1,27 @@
+# 编程 Agent 的应用实例。工作区根目录、模型与 MCP 工具服务都在这里配置。
+
+[[instances]]
+tenant = "local"
+id = "coding"
+application = "coding.agent"
+max_running = 4
+
+[instances.config.settings]
+root = "~/agentweft-workspaces/{user}"
+context_tokens = 128000
+
+[instances.config.models.coder]
+client = "primary"
+model = "sim-coder"
+
+[instances.config.models.fallback]
+client = "fallback"
+model = "sim-coder"
+
+[[instances]]
+tenant = "local"
+id = "coding-undo"
+application = "coding.undo"
+
+[instances.config.settings]
+root = "~/agentweft-workspaces/{user}"

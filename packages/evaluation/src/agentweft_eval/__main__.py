@@ -1,0 +1,126 @@
+"""评测命令行。
+
+用法:
+    python -m agentweft_eval freeze 模块:套件 目录
+    python -m agentweft_eval run 模块:套件 目录
+    python -m agentweft_eval report 模块:套件 目录
+    python -m agentweft_eval consistency 目录 判分器 判分器
+
+`report` 的退出码：0 通过，1 不通过，2 待验证；其他命令成功为 0。无法执行时为 3。
+"""
+
+import argparse
+import asyncio
+import importlib
+import sys
+from pathlib import Path
+
+import langsmith
+
+from agentweft_eval.errors import EvaluationError
+from agentweft_eval.evidence import Evidence
+from agentweft_eval.files import read_model, write_model, write_text
+from agentweft_eval.rendering import render
+from agentweft_eval.report import Report, consistency, grade
+from agentweft_eval.runner import run
+from agentweft_eval.suite import Suite
+from agentweft_eval.verdict import Decision
+
+# 各结论的退出码，供持续集成判断。
+EXIT_CODES = {Decision.PASS: 0, Decision.FAIL: 1, Decision.INCONCLUSIVE: 2}
+
+
+def load_suite(reference: str) -> Suite:
+    """导入评测套件。
+
+    Args:
+        reference: `模块:对象`。
+
+    Returns:
+        评测套件。
+
+    Raises:
+        EvaluationError: 找不到，或不是评测套件。
+    """
+    module, _, name = reference.partition(":")
+    try:
+        suite = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError) as error:
+        raise EvaluationError("suite_not_found", f"无法导入 {reference}: {error}") from error
+    if not isinstance(suite, Suite):
+        raise EvaluationError("suite_not_found", f"{reference} 不是评测套件")
+    return suite
+
+
+def _parser() -> argparse.ArgumentParser:
+    """定义命令行参数。
+
+    Returns:
+        参数解析器。
+    """
+    parser = argparse.ArgumentParser(prog="agentweft-eval", description="AgentWeft 离线评测")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, text in (
+        ("freeze", "冻结计划，之后判据与数据集不能再改"),
+        ("run", "执行还没有完成的用例，可以重复运行"),
+        ("report", "判分并得出结论"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("suite", help="评测套件，格式为 模块:对象")
+        command.add_argument("directory", type=Path, help="证据目录")
+    command = commands.add_parser("consistency", help="比较两个判分器是否一致")
+    command.add_argument("directory", type=Path, help="证据目录")
+    command.add_argument("first", help="判分器编号")
+    command.add_argument("second", help="判分器编号")
+    return parser
+
+
+def execute(arguments: argparse.Namespace) -> int:
+    """执行一个命令。
+
+    Args:
+        arguments: 命令行参数。
+
+    Returns:
+        退出码。
+    """
+    evidence = Evidence(arguments.directory)
+    report_path = arguments.directory / "report.json"
+    match arguments.command:
+        case "freeze":
+            plan = load_suite(arguments.suite).plan()
+            evidence.freeze(plan)
+            print(f"已冻结 {plan.digest}，共 {len(plan.slots())} 次执行")
+        case "run":
+            count = asyncio.run(run(load_suite(arguments.suite), evidence))
+            print(f"本次执行 {count} 次")
+        case "report":
+            report = asyncio.run(grade(load_suite(arguments.suite), evidence))
+            write_model(report_path, report)
+            write_text(arguments.directory / "report.md", render(report))
+            print(render(report))
+            return EXIT_CODES[report.verdict.decision]
+        case "consistency":
+            result = consistency(read_model(report_path, Report), arguments.first, arguments.second)
+            print(result.model_dump_json(indent=2))
+    return 0
+
+
+def main() -> None:
+    """命令行入口。
+
+    Raises:
+        SystemExit: 始终抛出，携带退出码。
+    """
+    # 评测内容含业务正文，不得上报到公有云。
+    langsmith.configure(enabled=False)
+    try:
+        code = execute(_parser().parse_args())
+    except EvaluationError as error:
+        print(f"{error.code}: {error}", file=sys.stderr)
+        code = 3
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()

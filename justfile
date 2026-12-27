@@ -1,0 +1,66 @@
+# 开发命令。执行 just 查看列表。
+
+# 显示全部命令
+default:
+    @just --list --unsorted
+
+# 安装开发环境
+setup:
+    uv sync --locked
+
+# 启动数据库、下游模拟器、接口、Worker 与执行器，运行公告示例
+up:
+    uv run --locked python -m tools.devstack up
+
+# 改为运行编程 Agent 示例，模型地址等环境变量见 examples/coding/README.md
+coding-up: down
+    AGENTWEFT_PLATFORM=examples.coding.local:platform \
+    AGENTWEFT_INSTANCES=examples/coding/instances.toml \
+    uv run --locked python -m tools.devstack up
+
+# 停止本地环境，保留数据
+down:
+    uv run --locked python -m tools.devstack down
+
+# 查看本地环境状态与访问地址
+status:
+    uv run --locked python -m tools.devstack status
+
+# 查看各进程最近的日志
+logs:
+    uv run --locked python -m tools.devstack logs
+
+# 停止本地环境并清空数据库
+reset:
+    uv run --locked python -m tools.devstack reset
+
+# 进入本地数据库命令行
+psql:
+    uv run --locked python -m tools.devstack psql
+
+# 自动整理格式与导入顺序
+fix:
+    uv run --locked ruff check --fix .
+    uv run --locked ruff format .
+
+# 运行测试，使用独立的临时数据库
+test *args:
+    uv run --locked pytest -n auto {{args}}
+
+# 合并前的全部检查
+check:
+    uv run --locked ruff check .
+    uv run --locked ruff format --check .
+    uv run --locked mypy
+    uv run --locked lint-imports
+    uv run --locked python -m tools.quality_gate
+    uv run --locked pytest -n auto
+
+# 故意改坏数据库函数，确认测试能发现
+mutation:
+    uv run --locked python -m tools.mutation_check
+
+# 检查 dcode 编程 Worker 的独立环境：版本与 ACP 握手，不调用模型
+coding-check:
+    cd workers/coding && uv sync --locked
+    uv run --locked python -m tools.coding_check

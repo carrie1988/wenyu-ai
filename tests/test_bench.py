@@ -1,0 +1,389 @@
+"""短请求：工具、模型、会话、权限与预算。不需要数据库。"""
+
+import asyncio
+import dataclasses
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from agentweft.contracts import (
+    AgentWeftError,
+    Application,
+    Budget,
+    CallContext,
+    ErrorCode,
+    Mode,
+    Phase,
+    Run,
+    Tool,
+)
+from agentweft.kernel.catalog import Catalog
+from agentweft.kernel.errors import ConfigurationError
+from agentweft.kernel.publication import InstanceEntry
+from agentweft.kernel.services import Platform
+from agentweft.testing import Bench, ScriptedModel, Users
+from examples.notices.contracts import WRITER, ArticleQuery, Articles, Notice
+from tests.notices import Notices
+
+
+async def rejected(call: Any) -> AgentWeftError:
+    """执行一个应当失败的调用。
+
+    Args:
+        call: 协程。
+
+    Returns:
+        框架错误。
+    """
+    with pytest.raises(AgentWeftError) as caught:
+        await call
+    return caught.value
+
+
+def test_answer_streams_text_and_remembers_the_session() -> None:
+    """回答逐段返回；同一会话的后续提问带上之前的问题，其他会话看不到。"""
+
+    async def scenario() -> None:
+        """在同一会话中连续提问，再换一个会话。"""
+        notices = Notices("八点开放", "不需要预约", "没有历史")
+        bench, session = await notices.bench(), uuid4()
+        first = await bench.invoke(
+            "notice-ask",
+            {"text": "几点开放", "keyword": "开放"},
+            notices.principal(),
+            session_id=session,
+        )
+        assert first.text == "八点开放"
+        assert first.output.model_dump() == {"text": "八点开放", "sources": ["A1"]}
+        await bench.invoke(
+            "notice-ask", {"text": "要预约吗"}, notices.principal(), session_id=session
+        )
+        await bench.invoke("notice-ask", {"text": "你好"}, notices.principal(), session_id=uuid4())
+        asked = [
+            [message["content"] for message in request.messages if message["role"] == "user"]
+            for request in notices.model.requests
+        ]
+        assert asked == [["几点开放"], ["几点开放", "要预约吗"], ["你好"]]
+
+    asyncio.run(scenario())
+
+
+def test_undeclared_fields_from_downstream_are_dropped() -> None:
+    """下游多返回的字段不会进入业务代码与提示词。"""
+
+    async def scenario() -> None:
+        """模拟器会多返回 `internal_cost`。"""
+        notices = Notices("好")
+        raw = (await notices.downstream.get("/articles")).json()
+        assert "internal_cost" in raw
+        await (await notices.bench()).invoke(
+            "notice-ask", {"text": "问"}, notices.principal(), session_id=uuid4()
+        )
+        assert "internal_cost" not in str(notices.model.requests[0].messages)
+
+    asyncio.run(scenario())
+
+
+def test_requests_without_permission_never_reach_downstream() -> None:
+    """缺少应用权限或工具权限时直接拒绝，模型没有被调用。"""
+
+    async def scenario() -> None:
+        """依次去掉两种权限。"""
+        notices = Notices()
+        bench = await notices.bench()
+        question = {"text": "问"}
+        stranger = await rejected(
+            bench.invoke("notice-ask", question, notices.principal("ops"), session_id=uuid4())
+        )
+        no_tool = await rejected(
+            bench.invoke("notice-ask", question, notices.principal("bob"), session_id=uuid4())
+        )
+        assert stranger.code is no_tool.code is ErrorCode.FORBIDDEN
+        assert notices.model.requests == []
+
+    asyncio.run(scenario())
+
+
+def test_invalid_input_is_reported_by_field_name() -> None:
+    """输入不符合契约时指出字段，不回显内容。"""
+
+    async def scenario() -> None:
+        """提交空问题与多余的敏感内容。"""
+        notices = Notices()
+        error = await rejected(
+            (await notices.bench()).invoke(
+                "notice-ask", {"text": "", "keyword": 7}, notices.principal(), session_id=uuid4()
+            )
+        )
+        assert error.code is ErrorCode.INVALID_INPUT
+        assert "text" in str(error)
+
+    asyncio.run(scenario())
+
+
+def _single_tool_platform(
+    handler: Any, budget: Budget, *, max_concurrency: int | None = None, replicas: int = 1
+) -> tuple[Platform, list[InstanceEntry]]:
+    """装配一个只调用一次工具的应用。
+
+    Args:
+        handler: 工具实现。
+        budget: 应用预算。
+        max_concurrency: 工具的并发上限。
+        replicas: 进程数。
+
+    Returns:
+        平台与应用实例。
+    """
+    tool = Tool(
+        name="probe.v1",
+        permission="use",
+        input=ArticleQuery,
+        output=Articles,
+        timeout_s=0.2,
+        max_concurrency=max_concurrency,
+    )
+
+    async def call_once(run: Run, data: ArticleQuery) -> Articles:
+        """调用一次工具。"""
+        return await run.call(tool, data)
+
+    catalog = Catalog("1")
+    catalog.add(
+        Application(
+            name="probe",
+            permission="use",
+            input=ArticleQuery,
+            output=Articles,
+            handler=call_once,
+            mode=Mode.INLINE,
+            budget=budget,
+            tools=(tool,),
+        )
+    )
+    catalog.tool(tool, handler)
+    users = Users({"u": {"use"}})
+    platform = Platform(catalog=catalog, identity=users, access=users, replicas=replicas)
+    return platform, [InstanceEntry(tenant="local", id="probe", application="probe")]
+
+
+def test_identity_in_the_input_is_ignored() -> None:
+    """输入中夹带的租户、用户与令牌不起作用，工具只看到登录身份。"""
+    seen: list[tuple[Any, dict[str, Any]]] = []
+
+    async def handler(ctx: CallContext, data: ArticleQuery) -> Any:
+        """记录工具实际得到的身份与输入。"""
+        seen.append((ctx.principal, data.model_dump()))
+        return {"items": []}
+
+    async def scenario() -> None:
+        """在输入中冒充另一个用户。"""
+        platform, entries = _single_tool_platform(handler, Budget(wall_s=5, tool_calls=1))
+        forged = {"keyword": "k", "tenant_id": "other", "principal": "root", "token": "secret"}
+        await (await Bench.create(platform, entries)).invoke(
+            "probe", forged, Users({}).principal("u")
+        )
+
+    asyncio.run(scenario())
+    assert seen == [(Users({}).principal("u"), {"keyword": "k"})]
+
+
+@pytest.mark.parametrize(
+    ("returned", "code"),
+    [
+        ({"items": [{"id": "1", "title": "t"}]}, ErrorCode.UPSTREAM_INVALID),
+        ("不是对象", ErrorCode.UPSTREAM_INVALID),
+        (KeyError("内部细节"), ErrorCode.INTERNAL),
+        (
+            AgentWeftError(
+                ErrorCode.UPSTREAM_THROTTLED, "限流", phase=Phase.UPSTREAM, upstream_status=429
+            ),
+            ErrorCode.UPSTREAM_THROTTLED,
+        ),
+    ],
+)
+def test_tool_failures_keep_their_meaning(returned: Any, code: ErrorCode) -> None:
+    """返回内容不符合契约、意外错误与上游错误各有自己的错误码，且不泄露内部细节。"""
+
+    async def handler(_: CallContext, __: ArticleQuery) -> Any:
+        """返回或抛出指定内容。"""
+        if isinstance(returned, Exception):
+            raise returned
+        return returned
+
+    async def scenario() -> None:
+        """调用一次并核对错误。"""
+        platform, entries = _single_tool_platform(handler, Budget(wall_s=5, tool_calls=1))
+        bench = await Bench.create(platform, entries)
+        error = await rejected(bench.invoke("probe", {}, Users({}).principal("u")))
+        assert error.code is code
+        assert "内部细节" not in str(error)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("wall_s", "code"),
+    [(5.0, ErrorCode.UPSTREAM_TIMEOUT), (0.1, ErrorCode.DEADLINE_EXCEEDED)],
+)
+def test_single_call_timeout_differs_from_total_deadline(wall_s: float, code: ErrorCode) -> None:
+    """单次调用超时与总时限已到使用不同的错误码。"""
+
+    async def handler(_: CallContext, __: ArticleQuery) -> Any:
+        """一直不返回。"""
+        await asyncio.sleep(10)
+
+    async def scenario() -> None:
+        """工具时限 0.2 秒，分别配合更长和更短的总时限。"""
+        platform, entries = _single_tool_platform(handler, Budget(wall_s=wall_s, tool_calls=1))
+        bench = await Bench.create(platform, entries)
+        assert (await rejected(bench.invoke("probe", {}, Users({}).principal("u")))).code is code
+
+    asyncio.run(scenario())
+
+
+def test_concurrency_never_exceeds_the_share_of_one_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上限按进程数平分；超出的请求短暂等待后返回过载，不会无限排队。"""
+    monkeypatch.setattr("agentweft.kernel.limits._QUEUE_WAIT_S", 0.05)
+    running, peak = 0, 0
+
+    async def handler(_: CallContext, __: ArticleQuery) -> Any:
+        """记录同时执行的数量。"""
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.15)
+        running -= 1
+        return {"items": []}
+
+    async def scenario() -> None:
+        """两个进程共 4 个名额，本进程同时发出 10 个请求。"""
+        platform, entries = _single_tool_platform(
+            handler, Budget(wall_s=5, tool_calls=1), max_concurrency=4, replicas=2
+        )
+        bench = await Bench.create(platform, entries)
+        user = Users({}).principal("u")
+        results = await asyncio.gather(
+            *(bench.invoke("probe", {}, user) for _ in range(10)), return_exceptions=True
+        )
+        codes = [item.code for item in results if isinstance(item, AgentWeftError)]
+        assert peak == 2
+        assert codes == [ErrorCode.OVERLOADED] * 8
+
+    asyncio.run(scenario())
+
+
+def test_two_models_of_one_service_share_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """并发上限属于模型服务，换用服务中的另一个模型不会得到额外名额。"""
+
+    async def scenario() -> None:
+        """占满一个模型的名额，再调用同一服务的另一个模型。"""
+        notices = Notices(always="好")
+        notices.platform.catalog.models["primary"] = dataclasses.replace(
+            notices.platform.catalog.models["primary"], max_concurrency=1
+        )
+        other = notices.entries[0].model_copy(deep=True, update={"id": "notice-ask-2"})
+        other.config["models"]["writer"]["model"] = "another"
+        bench = await Bench.create(notices.platform, [notices.entries[0], other])
+        blocked = asyncio.Event()
+
+        async def slow(_: Any) -> Any:
+            """占住名额直到测试放行。"""
+            await blocked.wait()
+
+        original = notices.model.complete
+        monkeypatch.setattr(notices.model, "complete", slow)
+        first = asyncio.create_task(
+            bench.invoke("notice-ask", {"text": "一"}, notices.principal(), session_id=uuid4())
+        )
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(notices.model, "complete", original)
+        error = await rejected(
+            bench.invoke("notice-ask-2", {"text": "二"}, notices.principal(), session_id=uuid4())
+        )
+        first.cancel()
+        assert error.code is ErrorCode.OVERLOADED
+
+    asyncio.run(scenario())
+
+
+def _generating_platform(model: ScriptedModel, tokens: int) -> tuple[Platform, list[InstanceEntry]]:
+    """装配一个只生成公告的应用。
+
+    Args:
+        model: 模型。
+        tokens: 令牌预算。
+
+    Returns:
+        平台与应用实例。
+    """
+
+    async def write(run: Run, data: ArticleQuery) -> Notice:
+        """生成一份公告。"""
+        return await run.generate(WRITER, [], Notice)
+
+    catalog = Catalog("1")
+    catalog.add(
+        Application(
+            name="write",
+            permission="use",
+            input=ArticleQuery,
+            output=Notice,
+            handler=write,
+            mode=Mode.INLINE,
+            budget=Budget(wall_s=5, tool_calls=1, model_tokens=tokens),
+            models=(WRITER,),
+        )
+    )
+    catalog.model("m", model)
+    users = Users({"u": {"use"}})
+    config = {"models": {"writer": {"client": "m", "model": "any"}}}
+    return Platform(catalog=catalog, identity=users, access=users), [
+        InstanceEntry(tenant="local", id="write", application="write", config=config)
+    ]
+
+
+def test_malformed_model_output_is_corrected_then_rejected() -> None:
+    """输出不符合契约时把问题告诉模型并重试，三次仍不符合则报错。"""
+
+    async def scenario() -> None:
+        """先在第二次改正，再始终不改正。"""
+        user = Users({}).principal("u")
+        good = ScriptedModel('{"title": "缺正文"}', '```json\n{"title": "t", "body": "b"}\n```')
+        platform, entries = _generating_platform(good, 1000)
+        outcome = await (await Bench.create(platform, entries)).invoke("write", {}, user)
+        assert outcome.output == Notice(title="t", body="b")
+        assert "body" in str(good.requests[1].messages[-1]["content"])
+
+        bad = ScriptedModel(always="不是 JSON")
+        platform, entries = _generating_platform(bad, 1000)
+        error = await rejected((await Bench.create(platform, entries)).invoke("write", {}, user))
+        assert error.code is ErrorCode.UPSTREAM_INVALID
+        assert len(bad.requests) == 3
+
+    asyncio.run(scenario())
+
+
+def test_token_budget_stops_further_model_calls() -> None:
+    """令牌用完后不再调用模型。"""
+
+    async def scenario() -> None:
+        """每次回复 15 个令牌，预算只够一次。"""
+        model = ScriptedModel(always="不是 JSON")
+        platform, entries = _generating_platform(model, 15)
+        error = await rejected(
+            (await Bench.create(platform, entries)).invoke("write", {}, Users({}).principal("u"))
+        )
+        assert error.code is ErrorCode.BUDGET_EXHAUSTED
+        assert len(model.requests) == 1
+
+    asyncio.run(scenario())
+
+
+def test_limits_smaller_than_process_count_fail_at_startup() -> None:
+    """并发上限分不到每个进程时，启动即失败并指出名称。"""
+    with pytest.raises(ConfigurationError, match=r"probe\.v1"):
+        _single_tool_platform(None, Budget(wall_s=1, tool_calls=1), max_concurrency=1, replicas=2)

@@ -1,0 +1,132 @@
+# 仓库根：uv 工作区与全部开发工具的配置。根目录本身不发布。
+[project]
+name = "wenyu-ai"
+version = "0.0.0"
+description = "问语·智枢平台与 AgentWeft（问语·智纬）框架的开发仓库"
+requires-python = ">=3.13,<3.14"
+dependencies = ["agentweft[runtime,agents]"]
+
+# 只在开发机和 CI 使用，不进入线上镜像。
+[dependency-groups]
+dev = [
+    "import-linter==2.18",
+    "mypy==2.5.0",
+    "types-jsonschema",
+    # 自带 PostgreSQL 16 可执行文件，本地与测试不依赖 Docker。
+    "pixeltable-pgserver==0.7.2",
+    "pytest==9.2.0",
+    "ruff==0.17.8",
+    "pytest-xdist>=3.9.0",
+]
+# 离线评测与模拟器。线上进程不得导入，由 import-linter 规则阻断。
+offline = ["agentweft-eval", "downstream-sim"]
+
+# 编程 Agent 示例额外使用的库：MCP 工具、终端显示，以及经 SOCKS 代理访问模型服务。
+examples = ["httpx-sse==0.4.3", "langchain-mcp-adapters==0.3.2", "rich==15.0.0", "socksio==1.0.0"]
+
+[tool.uv]
+package = false
+default-groups = ["dev", "offline", "examples"]
+
+[tool.uv.workspace]
+members = ["packages/agentweft", "packages/evaluation", "simulators"]
+
+[tool.uv.sources]
+agentweft = { workspace = true }
+agentweft-eval = { workspace = true }
+downstream-sim = { workspace = true }
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = [".", "packages/agentweft/src", "packages/evaluation/src", "simulators/src"]
+# docs 中的探针与代码示例保留原样；workers 有自己的 Python 版本。
+extend-exclude = ["docs", "workers"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "C90", "UP", "SIM", "RUF", "ASYNC", "S", "PLE"]
+# 中文文档使用全角标点，RUF001-003 会误报。
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.mccabe]
+# 单个函数的决策复杂度上限。
+max-complexity = 12
+
+[tool.ruff.lint.per-file-ignores]
+# 测试使用断言；本地工具只启动固定路径的程序，断言用于收窄类型。
+"tests/**" = ["S101", "S603"]
+"tools/**" = ["S101", "S603"]
+
+[tool.mypy]
+strict = true
+python_version = "3.13"
+files = [
+    "packages/agentweft/src",
+    "packages/evaluation/src",
+    "simulators/src",
+    "examples",
+    "tools",
+    "tests",
+]
+# 反例文件用来证明类型约束有效，由测试单独检查。
+exclude = ["tests/typing/"]
+explicit_package_bases = true
+mypy_path = ["packages/agentweft/src", "packages/evaluation/src", "simulators/src", "."]
+
+[[tool.mypy.overrides]]
+module = ["pixeltable_pgserver.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+pythonpath = ["."]
+
+[tool.importlinter]
+root_packages = ["agentweft", "agentweft_eval", "downstream_sim"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "契约层只依赖标准库与 pydantic"
+type = "forbidden"
+source_modules = ["agentweft.contracts"]
+forbidden_modules = [
+    "langgraph",
+    "langchain_core",
+    "deepagents",
+    "psycopg",
+    "httpx2",
+    "fastapi",
+    "opentelemetry",
+]
+
+[[tool.importlinter.contracts]]
+name = "框架分层：上层可以依赖下层，反之不行"
+type = "layers"
+layers = [
+    "agentweft.__main__",
+    "agentweft.testing",
+    "agentweft.server",
+    "agentweft.adapters",
+    "agentweft.kernel",
+    "agentweft.storage",
+    "agentweft.contracts",
+]
+
+[[tool.importlinter.contracts]]
+name = "执行引擎与网络客户端只出现在适配层"
+type = "forbidden"
+source_modules = ["agentweft.kernel", "agentweft.storage"]
+forbidden_modules = ["langgraph", "langchain_core", "deepagents", "httpx2", "fastapi"]
+
+[[tool.importlinter.contracts]]
+name = "线上代码不加载评测、测试套件与模拟器"
+type = "forbidden"
+source_modules = [
+    "agentweft.contracts",
+    "agentweft.storage",
+    "agentweft.kernel",
+    "agentweft.adapters",
+    "agentweft.server",
+]
+forbidden_modules = ["agentweft_eval", "downstream_sim", "agentweft.testing"]

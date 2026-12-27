@@ -1,0 +1,35 @@
+# 公告示例的应用实例。换模型、换下游、收紧审批都只改这里。
+
+[[instances]]
+tenant = "local"
+id = "notice-ask"
+application = "notice.ask"
+
+[instances.config.models.writer]
+client = "primary"
+model = "sim-writer"
+
+[[instances]]
+tenant = "local"
+id = "notice-publishing"
+application = "notice.publishing"
+max_running = 10
+
+[instances.config.models.writer]
+client = "primary"
+model = "sim-writer"
+
+[instances.config.actions."notice.publish.v1"]
+environment = "simulator"
+
+[[instances]]
+tenant = "local"
+id = "notice-assistant"
+application = "notice.assistant"
+
+[instances.config.models.writer]
+client = "primary"
+model = "sim-writer"
+
+[instances.config.actions."notice.publish.v1"]
+environment = "simulator"

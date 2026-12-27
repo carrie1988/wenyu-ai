@@ -1,0 +1,175 @@
+"""配置链路、指标与日志的导出。每个进程启动时调用一次。"""
+
+import json
+import logging
+import os
+import threading
+import time
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
+
+import langsmith
+from opentelemetry import metrics, trace
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.metrics import CallbackOptions, Observation
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import MetricReader, PeriodicExportingMetricReader
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+
+from agentweft.adapters.redaction import Redactor
+from agentweft.kernel.logcontext import log_fields
+from agentweft.kernel.telemetry import current_trace_parent, trace_id
+
+# 链路发送队列的上限。队列满时丢弃新的片段，不阻塞业务。
+_QUEUE_SIZE = 4096
+# 退出前发送剩余数据的时限，单位秒。必须明显小于容器平台的停机宽限期。
+_FINISH_S = 5.0
+# 任何一个存在即表示已配置接收端。
+_ENDPOINTS = (
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+)
+
+
+class JsonFormatter(logging.Formatter):
+    """把日志写成单行 JSON，附上任务与链路编号，并遮盖凭据。
+
+    Attributes:
+        redact: 遮盖函数。
+    """
+
+    def __init__(self, redact: Redactor) -> None:
+        """指定遮盖函数。
+
+        Args:
+            redact: 遮盖函数。
+        """
+        super().__init__()
+        self.redact = redact
+
+    def format(self, record: logging.LogRecord) -> str:
+        """格式化一条日志。
+
+        Args:
+            record: 日志记录。
+
+        Returns:
+            单行 JSON。
+        """
+        content: dict[str, object] = {
+            "at": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            **log_fields(),
+        }
+        if number := trace_id(current_trace_parent()):
+            content["trace_id"] = number
+        if record.exc_info:
+            content["exception"] = self.formatException(record.exc_info)
+        return self.redact(json.dumps(content, ensure_ascii=False))
+
+
+def configure_logging(secrets: Iterable[str] = (), level: int = logging.INFO) -> None:
+    """把根日志改为单行 JSON，输出到标准错误。
+
+    Args:
+        secrets: 需要遮盖的凭据。
+        level: 最低级别。
+    """
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter(Redactor(secrets)))
+    logging.basicConfig(level=level, handlers=[handler], force=True)
+
+
+def configure_export(
+    service: str,
+    version: str,
+    *,
+    sample_ratio: float = 1.0,
+    spans: SpanExporter | None = None,
+    measures: MetricReader | None = None,
+) -> Callable[[], None]:
+    """开始记录链路与指标。
+
+    地址与认证使用 OpenTelemetry 的标准环境变量，例如 `OTEL_EXPORTER_OTLP_ENDPOINT`。
+    没有配置地址时只生成链路编号供日志关联，不发送数据。
+    调用方已经采样的链路始终保留，保证一条链路不会只剩一半。
+
+    Args:
+        service: 服务名，按角色区分，例如 `agentweft-worker`。
+        version: 发布版本号。
+        sample_ratio: 新链路的采样比例，0 到 1。
+        spans: 链路去向；None 表示按环境变量发送。
+        measures: 指标去向；None 表示按环境变量发送。
+
+    Returns:
+        进程退出前调用的函数，用于发送剩余数据。
+    """
+    # LangChain 自带的上报会把提示词与业务正文发往外部，无论环境变量如何设置都关闭。
+    langsmith.configure(enabled=False)
+    if any(os.environ.get(name) for name in _ENDPOINTS):
+        spans = spans or OTLPSpanExporter()
+        measures = measures or PeriodicExportingMetricReader(OTLPMetricExporter())
+    resource = Resource.create({"service.name": service, "service.version": version})
+    tracing = TracerProvider(
+        resource=resource,
+        sampler=ParentBased(TraceIdRatioBased(sample_ratio)),
+        shutdown_on_exit=False,
+    )
+    if spans:
+        tracing.add_span_processor(BatchSpanProcessor(spans, max_queue_size=_QUEUE_SIZE))
+    metering = MeterProvider(
+        resource=resource, metric_readers=[measures] if measures else [], shutdown_on_exit=False
+    )
+    trace.set_tracer_provider(tracing)
+    metrics.set_meter_provider(metering)
+
+    return lambda: _finish(tracing.shutdown, metering.shutdown)
+
+
+def _finish(*jobs: Callable[[], None]) -> None:
+    """发送剩余数据。超过时限就放弃，不能因为接收端故障而拖住进程退出。
+
+    Args:
+        jobs: 各自的停止函数，同时执行。
+    """
+    threads = [threading.Thread(target=job, daemon=True) for job in jobs]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + _FINISH_S
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+
+class HealthGauges:
+    """把数据库中的运行健康快照暴露为指标，例如排队数量与转人工的动作数。
+
+    Attributes:
+        latest: 最近一次快照，由执行器周期更新。
+    """
+
+    def __init__(self) -> None:
+        """注册指标。"""
+        self.latest: dict[str, float] = {}
+        metrics.get_meter("agentweft").create_observable_gauge(
+            "agentweft.health",
+            callbacks=[self._observe],
+            description="排队、结果不明、转人工与待审批的数量和最长等待时间",
+        )
+
+    def _observe(self, options: CallbackOptions) -> Iterable[Observation]:
+        """返回最近一次快照。
+
+        Args:
+            options: 采集选项，未使用。
+
+        Returns:
+            每个指标名一个观测值。
+        """
+        return [Observation(value, {"name": name}) for name, value in self.latest.items()]

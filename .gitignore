@@ -1,0 +1,16 @@
+# 本地数据库、日志与进程号
+.dev/
+# Python 环境与缓存
+.venv/
+__pycache__/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.import_linter_cache/
+dist/
+# 本机配置与凭据
+.env
+.env.*
+# 编辑器插件生成的运行时文件
+.github/modernize/
+.DS_Store

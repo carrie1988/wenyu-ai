@@ -1,0 +1,268 @@
+"""编程 Agent 的执行环境：进程清理、文件读写与沙箱的实际拦截效果。
+
+拦截测试需要在没有外层沙箱的终端中执行；系统沙箱不可用时跳过，并说明原因。
+"""
+
+import asyncio
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from examples.coding.confinement import (
+    Boundary,
+    bubblewrap,
+    host_environment,
+    seatbelt,
+    system_confinement,
+)
+from examples.coding.processes import run_process
+from examples.coding.sandbox import FileUpdate, WorkspaceSandbox
+from tests.coding import unconfined
+
+
+@pytest.fixture
+def boundary(tmp_path: Path) -> Boundary:
+    """准备一个工作区，以及不应被看到的内容。
+
+    Args:
+        tmp_path: 临时目录。
+
+    Returns:
+        沙箱边界，用户目录指向临时目录。
+    """
+    base = tmp_path.resolve()
+    workspace, private = base / "root" / "alice" / "app", base / "state" / "one" / "private"
+    home, neighbour = base / "home", base / "root" / "bob" / "app"
+    for directory in (workspace / ".git", private, home / ".ssh", neighbour):
+        directory.mkdir(parents=True)
+    (workspace / "main.py").write_text("LIMIT = 1\n")
+    (workspace / ".git" / "config").write_text("[core]\n")
+    (workspace / ".env").write_text("SECRET=1\n")
+    (home / ".ssh" / "id").write_text("SECRET\n")
+    (neighbour / "code.py").write_text("SECRET\n")
+    (base / "state" / "one" / "changes.json").write_text("SECRET\n")
+    return Boundary(workspace, private, (base / "root", base / "state"), home)
+
+
+def _sandbox(boundary: Boundary) -> WorkspaceSandbox:
+    """创建使用系统沙箱的执行环境，不可用时跳过测试。
+
+    Args:
+        boundary: 沙箱边界。
+
+    Returns:
+        执行环境。
+    """
+    confine = system_confinement()
+    if confine is None:
+        pytest.skip("本机没有可用的系统沙箱")
+    probe = confine(boundary, boundary.workspace, ["/bin/echo", "ok"])
+    result = subprocess.run(probe, capture_output=True, check=False)
+    if result.returncode != 0:
+        pytest.skip("当前终端本身在沙箱中，不能再启动沙箱")
+    return WorkspaceSandbox(boundary, boundary.workspace, confine)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env",
+        "echo x > .env",
+        "mv .env visible",
+        "echo x >> .git/config",
+        "rm -rf .git/config",
+        "cat {home}/.ssh/id",
+        "echo x > {home}/.ssh/new",
+        "echo x > {home}/escaped",
+        "cat {root}/bob/app/code.py",
+        "ls {root}/bob/app/ | grep code",
+        "ln -s {root}/bob/app/code.py link && cat link",
+        "cat {state}/one/changes.json",
+        "echo x > {state}/one/changes.json",
+        "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), 3)\"",
+        "python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 3)\"",
+    ],
+)
+def test_confinement_blocks(boundary: Boundary, command: str) -> None:
+    """凭据、其他用户的工作区、本应用的状态、.git 与网络都不可用。"""
+    sandbox = _sandbox(boundary)
+
+    async def scenario() -> None:
+        """在本机监听一个端口，然后执行命令。"""
+        server = await asyncio.start_server(lambda *_: None, "127.0.0.1", 0)
+        async with server:
+            text = command.format(
+                home=boundary.home,
+                root=boundary.workspace.parents[1],
+                state=boundary.private.parents[1],
+                port=server.sockets[0].getsockname()[1],
+            )
+            result = await sandbox.aexecute(text, timeout=20)
+        assert "SECRET" not in result.output
+        # 被遮盖的文件在 Linux 上表现为空设备，读写都会“成功”；联网则必须失败。
+        assert result.exit_code != 0 or "socket" not in command
+
+    asyncio.run(scenario())
+    assert (boundary.workspace / ".env").read_text() == "SECRET=1\n"
+    assert (boundary.workspace / ".git" / "config").read_text() == "[core]\n"
+    assert not (boundary.home / "escaped").exists()
+    assert (boundary.private.parent / "changes.json").read_text() == "SECRET\n"
+
+
+def test_confinement_allows_normal_development(boundary: Boundary) -> None:
+    """工作区可以读写，临时目录与缓存可用，Git 可以读取。"""
+    sandbox = _sandbox(boundary)
+
+    async def scenario() -> None:
+        """执行常见操作。"""
+        await sandbox.prepare()
+        for command in (
+            "mkdir -p out && echo x > out/a && cat main.py",
+            "mktemp && echo x > $TMPDIR/a && mkdir -p $UV_CACHE_DIR",
+            "python3 -c 'import tempfile; tempfile.TemporaryFile()'",
+            "cat .git/config",
+        ):
+            result = await sandbox.aexecute(command, timeout=20)
+            assert result.exit_code == 0, result.output
+        update = FileUpdate(str(boundary.workspace / "main.py"), b"LIMIT = 1\n", b"LIMIT = 2\n")
+        assert await sandbox.replace([update]) is None
+        # 有一个文件不允许修改时，已经写入的文件要还原。
+        denied = FileUpdate(str(boundary.workspace / ".git" / "new"), None, b"x")
+        again = FileUpdate(str(boundary.workspace / "main.py"), b"LIMIT = 2\n", b"LIMIT = 3\n")
+        assert await sandbox.replace([again, denied]) is not None
+        [found, hidden] = await sandbox.adownload_files(
+            [str(boundary.workspace / "main.py"), str(boundary.workspace / ".env")]
+        )
+        assert found.content == b"LIMIT = 2\n"
+        assert hidden.content is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt 只用于 macOS")
+def test_seatbelt_policy_puts_denials_last(boundary: Boundary) -> None:
+    """拒绝规则都在放行之后；路径不拼进策略文本；默认不放行网络。"""
+    [_, _, policy, *rest] = seatbelt(boundary, boundary.workspace, ["ls"])
+    lines = policy.splitlines()
+    assert max(i for i, line in enumerate(lines) if line.startswith("(allow")) < min(
+        i for i, line in enumerate(lines) if line.startswith("(deny file")
+    )
+    assert "network-outbound" not in policy
+    assert str(boundary.workspace) not in policy
+    assert rest[-1] == "ls"
+
+
+def test_bubblewrap_mounts_masks_last(boundary: Boundary) -> None:
+    """后挂载的覆盖先挂载的，因此遮盖必须排在可写目录之后。"""
+    arguments = bubblewrap(boundary, boundary.workspace, ["ls"])
+    text = " ".join(arguments)
+    workspace = boundary.workspace
+    order = [
+        text.index(part)
+        for part in (
+            f"--tmpfs {workspace.parents[1]}",
+            f"--bind {workspace} {workspace}",
+            f"--ro-bind {workspace}/.git {workspace}/.git",
+            f"--ro-bind /dev/null {workspace}/.env",
+            "-- ls",
+        )
+    ]
+    assert order == sorted(order)
+    assert "--unshare-all" in arguments
+
+
+def test_environment_does_not_carry_secrets(
+    boundary: Boundary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模型密钥与数据库口令不会传给命令；网络代理只传给沙箱外的命令。"""
+    monkeypatch.setenv("CODING_MODEL_KEY", "SECRET")
+    monkeypatch.setenv("AGENTWEFT_DSN", "SECRET")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy")
+    inside, outside = boundary.environment(), host_environment()
+    assert "SECRET" not in {*inside.values(), *outside.values()}
+    assert "HTTPS_PROXY" not in inside
+    assert outside["HTTPS_PROXY"] == "http://proxy"
+    assert inside["TMPDIR"].startswith(str(boundary.private))
+
+
+def _run(command: str, **options: float) -> Callable[[Path], tuple[bytes, int | None, bool]]:
+    """准备执行一条命令。
+
+    Args:
+        command: 命令。
+        options: 传给 `run_process` 的选项。
+
+    Returns:
+        在指定目录中执行的函数。
+    """
+
+    def start(cwd: Path) -> tuple[bytes, int | None, bool]:
+        """执行。
+
+        Args:
+            cwd: 工作目录。
+
+        Returns:
+            输出、退出码与是否截断。
+        """
+        settings = {"timeout_s": 10.0, "output_limit": 1000, **options}
+        done = asyncio.run(
+            run_process(
+                ["/bin/bash", "-c", command],
+                cwd=cwd,
+                env=host_environment(),
+                timeout_s=settings["timeout_s"],
+                output_limit=int(settings["output_limit"]),
+            )
+        )
+        return done.output, done.exit_code, done.truncated
+
+    return start
+
+
+def test_background_processes_do_not_delay_or_survive(tmp_path: Path) -> None:
+    """命令结束后不等待后台进程，并把它们一起结束。"""
+    started = time.monotonic()
+    output, code, _ = _run("(sleep 2; touch survived) & echo done")(tmp_path)
+    assert (output, code) == (b"done\n", 0)
+    assert time.monotonic() - started < 1.5
+    time.sleep(max(0.0, 2.5 - (time.monotonic() - started)))
+    assert not (tmp_path / "survived").exists()
+
+
+def test_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
+    """超时后保留已有输出，并结束全部子进程。"""
+    output, code, _ = _run("echo begin; (sleep 1.5; touch survived) ; sleep 9", timeout_s=0.5)(
+        tmp_path
+    )
+    assert (output, code) == (b"begin\n", None)
+    time.sleep(1.5)
+    assert not (tmp_path / "survived").exists()
+
+
+def test_output_is_bounded(tmp_path: Path) -> None:
+    """输出超过上限时截断，命令仍然正常结束。"""
+    output, code, truncated = _run(f"{sys.executable} -c 'print(\"x\" * 5_000_000)'")(tmp_path)
+    assert (len(output), code, truncated) == (1000, 0, True)
+
+
+def test_large_output_can_be_read_back(boundary: Boundary) -> None:
+    """输出较多时只返回开头与结尾，完整内容保存在沙箱内的文件中。"""
+    sandbox = WorkspaceSandbox(boundary, boundary.workspace, unconfined)
+
+    async def scenario() -> None:
+        """产生较多输出，再读取完整内容。"""
+        await sandbox.prepare()
+        target = str(boundary.private / "output" / "full")
+        result = await sandbox.aexecute_with_offload("seq 1 50000", target, max_inline_bytes=1000)
+        assert result.offloaded
+        assert result.response.exit_code == 0
+        assert len(result.response.output) < 5000
+        [full] = await sandbox.adownload_files([target])
+        assert (full.content or b"").split()[24_999] == b"25000"
+
+    asyncio.run(scenario())
