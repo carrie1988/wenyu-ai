@@ -1,8 +1,6 @@
 """应用实例：把应用声明与某个租户的模型、工具实现、目标环境和参数绑定起来。"""
 
-import asyncio
 import dataclasses
-import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -14,9 +12,6 @@ from agentweft.kernel.catalog import Catalog, ModelSource
 from agentweft.kernel.errors import ConfigurationError, disabled, not_found
 from agentweft.storage.control import ControlStore
 
-# 本模块的日志。
-_log = logging.getLogger(__name__)
-
 
 # 一个模型角色的绑定。
 class ModelBinding(BaseModel):
@@ -26,7 +21,8 @@ class ModelBinding(BaseModel):
     client: str
     # 模型名，原样传给模型服务。
     model: str
-    # 单次调用的时限，单位秒；实际时限不超过任务剩余时间。
+    # 等待模型响应的时限，单位秒：一次返回时等待整个回复，逐段返回时等待下一段。
+    # 实际时限不超过任务剩余时间。
     timeout_s: float = 120.0
     # 附加参数，例如供应方特有的开关。
     options: dict[str, JsonValue] = Field(default_factory=dict)
@@ -111,10 +107,11 @@ def resolve(catalog: Catalog, row: Mapping[str, Any]) -> ResolvedInstance:
     where = f"实例 {row['tenant_id']}/{row['instance_id']}"
     app = catalog.applications.get(row["app_id"])
     if app is None:
-        raise ConfigurationError([f"{where}: 应用 {row['app_id']} 未注册"])
+        known = _listed(catalog.applications)
+        raise ConfigurationError([f"{where}: 应用 {row['app_id']} 未注册，已注册: {known}"])
     try:
         config = InstanceConfig.model_validate(row["config"])
-        settings = app.settings.model_validate(config.settings) if app.settings else None
+        settings = _settings(where, app.settings, config.settings) if app.settings else None
     except ValidationError as error:
         details = [
             f"{where}: {'.'.join(map(str, item['loc']))} {item['msg']}" for item in error.errors()
@@ -179,13 +176,19 @@ def _binding_problems(
     for tool in app.tools:
         match len(_handlers(catalog, tool.name, config)):
             case 0:
-                yield f"工具 {tool.name} 没有可用的实现"
+                known = _listed(catalog.handlers.get(tool.name, {}))
+                chosen = config.tools.get(tool.name, "default")
+                yield f"工具 {tool.name} 没有实现 {chosen}，已用 catalog.tool 注册: {known}"
             case count if count > 1:
-                yield f"工具 {tool.name} 有 {count} 个实现，需要在 tools 中指定"
+                known = _listed(catalog.handlers[tool.name])
+                yield f"工具 {tool.name} 有 {count} 个实现，需要在 tools 中指定其中一个: {known}"
     for role in app.models:
         binding = config.models.get(role.name)
-        if binding is None or binding.client not in catalog.models:
-            yield f"模型角色 {role.name} 没有绑定到已注册的模型服务"
+        if binding is None:
+            yield f"模型角色 {role.name} 没有绑定，请在 models.{role.name} 中填写 client 与 model"
+        elif binding.client not in catalog.models:
+            known = _listed(catalog.models)
+            yield f"模型角色 {role.name} 绑定的模型服务 {binding.client} 未注册，已注册: {known}"
     for name in sorted(app.starts - config.starts.keys()):
         yield f"没有为长任务应用 {name} 指定目标实例"
     yield from _action_problems(catalog, app, config)
@@ -207,8 +210,14 @@ def _action_problems(
     """
     for action in app.actions:
         bound = config.actions.get(action.name)
-        if bound is None or (action.name, bound.environment) not in catalog.connectors:
-            yield f"写动作 {action.name} 没有绑定到已注册的连接器环境"
+        if bound is None:
+            yield f'写动作 {action.name} 没有绑定，请在 actions."{action.name}" 中填写 environment'
+        elif (action.name, bound.environment) not in catalog.connectors:
+            known = _listed(place for name, place in catalog.connectors if name == action.name)
+            yield (
+                f"写动作 {action.name} 在环境 {bound.environment} 没有连接器，"
+                f"已用 catalog.connector 注册: {known}"
+            )
         elif not _is_tightened(action, bound.approval):
             yield f"写动作 {action.name} 的审批配置放宽了声明中的要求"
 
@@ -234,6 +243,42 @@ def _unknown_names(app: Application[Any, Any], config: InstanceConfig) -> Iterat
             yield f"{group} 中的 {name} 未在应用中声明"
     if config.settings and app.settings is None:
         yield "应用没有声明参数，但配置了 settings"
+
+
+def _settings(where: str, model: type[BaseModel], values: Mapping[str, JsonValue]) -> BaseModel:
+    """校验应用参数。没有声明的名称默认报错，否则写错名称会悄悄使用默认值。
+
+    Args:
+        where: 实例位置，用于说明。
+        model: 应用声明的参数模型。
+        values: 实例配置中的参数。
+
+    Returns:
+        已校验的参数。
+
+    Raises:
+        ValidationError: 参数不符合声明。
+        ConfigurationError: 应用的校验代码出错。
+    """
+    try:
+        return model.model_validate(values, extra=model.model_config.get("extra") or "forbid")
+    except ValidationError:
+        raise
+    except Exception as error:
+        problem = f"{where}: 校验 settings 的代码出错: {type(error).__name__}: {error}"
+        raise ConfigurationError([problem]) from error
+
+
+def _listed(names: Iterable[str]) -> str:
+    """列出可用的名称，便于发现拼写错误。
+
+    Args:
+        names: 名称。
+
+    Returns:
+        按字母排列的名称；没有时为“无”。
+    """
+    return "、".join(sorted(names)) or "无"
 
 
 def _is_tightened(action: Action[Any, Any], override: ApprovalOverride | None) -> bool:
@@ -299,7 +344,8 @@ class Directory:
         Returns:
             全部问题；没有问题时为空列表。
         """
-        switches = await self.control.switches()
+        # 停用必须立即生效，不受后面读取与解析实例是否成功影响。
+        self._switches = await self.control.switches()
         fresh: dict[tuple[str, str], ResolvedInstance] = {}
         known: set[tuple[str, str]] = set()
         problems: list[str] = []
@@ -314,18 +360,8 @@ class Directory:
                 problems += error.problems
                 if key in self._instances:
                     fresh[key] = self._instances[key]
-        self._instances, self._known, self._switches = fresh, known, switches
+        self._instances, self._known = fresh, known
         return problems
-
-    async def keep_fresh(self) -> None:
-        """持续刷新，直到被取消。读取失败时继续使用旧快照。"""
-        while True:
-            await asyncio.sleep(self.refresh_s)
-            try:
-                for problem in await self.refresh():
-                    _log.error("应用实例配置有问题: %s", problem)
-            except Exception:
-                _log.warning("刷新应用实例失败，继续使用旧配置", exc_info=True)
 
     def find(self, tenant_id: str, instance_id: str) -> ResolvedInstance:
         """取得可执行的实例。

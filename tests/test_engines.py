@@ -23,8 +23,8 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from agentweft.adapters.checkpoint import CHECKPOINT_SCHEMA, FencedCheckpointSaver
-from agentweft.storage.database import Database, Pool
-from agentweft.storage.errors import LeaseLostError
+from agentweft.storage.database import Database
+from agentweft.storage.errors import DatabaseUnavailableError, LeaseLostError
 from tests.kernel import Kernel
 
 # 会写入检查点的上游方法。围栏必须覆盖或禁用每一个。
@@ -73,20 +73,20 @@ class State(TypedDict, total=False):
     second: str
 
 
-def with_pool(kernel: Kernel, scenario: Callable[[Pool], Awaitable[None]]) -> None:
-    """以 Worker 账号打开连接池并运行一个异步场景。
+def with_database(kernel: Kernel, scenario: Callable[[Database], Awaitable[None]]) -> None:
+    """以 Worker 账号打开数据库并运行一个异步场景。
 
     Args:
         kernel: 内核访问对象。
-        scenario: 使用连接池的场景。
+        scenario: 使用数据库的场景。
     """
 
     async def main() -> None:
-        """打开连接池并执行场景。"""
+        """打开数据库并执行场景。"""
         database = Database(kernel.database.dsn("dev_worker"), search_path=CHECKPOINT_SCHEMA)
         await database.open()
         try:
-            await scenario(database.pool)
+            await scenario(database)
         finally:
             await database.close()
 
@@ -133,23 +133,118 @@ def test_stale_worker_cannot_overwrite_checkpoint(kernel: Kernel) -> None:
         builder.add_edge("done", END)
         return builder.compile(checkpointer=saver)
 
-    async def scenario(pool: Pool) -> None:
+    async def scenario(database: Database) -> None:
         """旧执行者停在节点中，新执行者接管并完成，随后放行旧执行者。"""
         config = {"configurable": {"thread_id": str(stale[0])}}
         gate = asyncio.Event()
-        old = graph(FencedCheckpointSaver(pool, kernel.tenant, *stale), "old", gate)
+        old = graph(FencedCheckpointSaver(database, kernel.tenant, *stale), "old", gate)
         blocked = asyncio.create_task(old.ainvoke({}, config, durability="sync"))
         await asyncio.sleep(1.1)
         current = kernel.claim("new")
         assert current and current[1] == stale[1] + 1
-        new = graph(FencedCheckpointSaver(pool, kernel.tenant, *current), "new")
+        new = graph(FencedCheckpointSaver(database, kernel.tenant, *current), "new")
         await new.ainvoke(None, config, durability="sync")
         gate.set()
         with pytest.raises(LeaseLostError):
             await blocked
         assert (await new.aget_state(config)).values["owner"] == "new"
 
-    with_pool(kernel, scenario)
+    with_database(kernel, scenario)
+
+
+def test_reading_a_checkpoint_has_a_time_limit(kernel: Kernel) -> None:
+    """数据库没有应答时，读取检查点按时报告数据库不可用，任务才能重试，而不是等到总时限用完。"""
+    run = kernel.running()
+
+    async def scenario() -> None:
+        """锁住检查点表，使读取一直等待。"""
+        database = Database(
+            kernel.database.dsn("dev_worker"), search_path=CHECKPOINT_SCHEMA, response_s=0.3
+        )
+        await database.open()
+        saver = FencedCheckpointSaver(database, kernel.tenant, *run)
+        config: Any = {"configurable": {"thread_id": str(run[0]), "checkpoint_ns": ""}}
+        try:
+            with pytest.raises(DatabaseUnavailableError):
+                await asyncio.wait_for(saver.aget_tuple(config), 3)
+            with pytest.raises(DatabaseUnavailableError):
+                await asyncio.wait_for(anext(saver.alist(config)), 3)
+        finally:
+            await database.close()
+
+    with kernel.connection("aw_owner") as connection, connection.transaction():
+        connection.execute("LOCK TABLE agentweft_checkpoint.checkpoints")
+        asyncio.run(scenario())
+
+
+def test_slow_reader_of_history_is_not_cut_off(kernel: Kernel) -> None:
+    """逐个处理历史检查点时，处理时间不计入数据库时限，也不占住连接。"""
+    run = kernel.running()
+
+    async def done(state: State) -> State:
+        """不改变状态。"""
+        return {}
+
+    async def scenario(database: Database) -> None:
+        """每处理一个检查点都超过数据库时限。"""
+        saver = FencedCheckpointSaver(database, kernel.tenant, *run)
+        flow = StateGraph(State)
+        flow.add_node("done", done)
+        flow.add_edge(START, "done")
+        graph = flow.compile(checkpointer=saver)
+        config: Any = {"configurable": {"thread_id": str(run[0])}}
+        await graph.ainvoke({"owner": "me"}, config, durability="sync")
+        database.response_s = 0.2
+        seen = 0
+        async for _ in graph.aget_state_history(config):
+            await asyncio.sleep(0.3)
+            seen += 1
+        assert seen == 3
+
+    with_database(kernel, scenario)
+
+
+def test_node_that_keeps_crashing_is_stopped(kernel: Kernel) -> None:
+    """节点反复使进程崩溃时任务最终失败：从检查点继续本身不算新进展。"""
+    run_id, _ = kernel.accept("k")
+    entries = 0
+
+    async def crash_once(database: Database, run: tuple[uuid.UUID, int]) -> None:
+        """进入节点后中断执行，模拟进程被杀死。"""
+        entered = asyncio.Event()
+
+        async def work(state: State) -> State:
+            """标记已进入，然后一直不返回。"""
+            nonlocal entries
+            entries += 1
+            entered.set()
+            await asyncio.sleep(60)
+            return {}
+
+        builder = StateGraph(State)
+        builder.add_node("work", work)
+        builder.add_edge(START, "work")
+        graph: Any = builder.compile(
+            checkpointer=FencedCheckpointSaver(database, kernel.tenant, *run)
+        )
+        config = {"configurable": {"thread_id": str(run[0])}}
+        first = entries == 0
+        attempt = asyncio.create_task(
+            graph.ainvoke({"owner": "x"} if first else None, config, durability="sync")
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        attempt.cancel()
+        await asyncio.gather(attempt, return_exceptions=True)
+
+    async def scenario(database: Database) -> None:
+        """每次崩溃后让租约过期，由下一个执行者接管。"""
+        while run := kernel.claim():
+            await crash_once(database, run)
+            kernel.owner("UPDATE agentweft.runs SET lease_until = now() WHERE run_id = %s", run_id)
+
+    with_database(kernel, scenario)
+    assert entries == 6
+    assert kernel.run_state(run_id) == "failed"
 
 
 def test_waits_resume_separately_and_context_stays_out_of_storage(kernel: Kernel) -> None:
@@ -167,14 +262,16 @@ def test_waits_resume_separately_and_context_stays_out_of_storage(kernel: Kernel
 
         return node
 
-    async def scenario(pool: Pool) -> None:
+    async def scenario(database: Database) -> None:
         """先恢复一个等待，确认另一个仍在，再恢复另一个。"""
         builder = StateGraph(State, context_schema=Secret)
         for field in ("first", "second"):
             builder.add_node(f"wait_{field}", waiting(field))
             builder.add_edge(START, f"wait_{field}")
             builder.add_edge(f"wait_{field}", END)
-        graph: Any = builder.compile(checkpointer=FencedCheckpointSaver(pool, kernel.tenant, *run))
+        graph: Any = builder.compile(
+            checkpointer=FencedCheckpointSaver(database, kernel.tenant, *run)
+        )
         config = {"configurable": {"thread_id": str(run[0])}}
         options = {"context": Secret(token), "durability": "sync"}
         result = await graph.ainvoke({}, config, **options)
@@ -184,7 +281,7 @@ def test_waits_resume_separately_and_context_stays_out_of_storage(kernel: Kernel
         result = await graph.ainvoke(Command(resume={waits["second"]: "2"}), config, **options)
         assert (result["first"], result["second"]) == ("1", "2")
 
-    with_pool(kernel, scenario)
+    with_database(kernel, scenario)
     for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
         rows = kernel.owner(f"SELECT t::text FROM {CHECKPOINT_SCHEMA}.{table} t")  # noqa: S608
         assert rows

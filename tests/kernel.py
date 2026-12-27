@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
@@ -11,7 +12,7 @@ from typing import Any
 
 import psycopg
 
-from tools.localpg import LocalPostgres
+from agentweft.testing.postgres import LocalPostgres
 
 # 免审批提案的审批参数。
 NO_APPROVAL = None
@@ -167,20 +168,23 @@ class Kernel(Access):
         )[0]
         return row[0], row[1]
 
-    def claim(self, worker: str = "w", lease: str = "30 s") -> tuple[uuid.UUID, int] | None:
+    def claim(
+        self, claim: str = "w", lease: str = "30 s", repeated: bool = False
+    ) -> tuple[uuid.UUID, int] | None:
         """领取一个任务。
 
         Args:
-            worker: 执行者名称。
+            claim: 领取编号。
             lease: 租约时长。
+            repeated: 是否沿用上一次的编号。
 
         Returns:
             任务编号与租约代次；没有可领取的任务为 None。
         """
         rows = self.query(
             "dev_worker",
-            "SELECT run_id, lease_epoch FROM agentweft.claim_run(%s, %s, %s::interval)",
-            *(worker, [self.release], lease),
+            "SELECT run_id, lease_epoch FROM agentweft.claim_run(%s, %s, %s::interval, %s)",
+            *(claim, [self.release], lease, repeated),
         )
         return (rows[0][0], rows[0][1]) if rows else None
 
@@ -228,12 +232,15 @@ class Kernel(Access):
         )[0]
         return row[0], row[1], row[2]
 
-    def claim_action(self, mode: str = "dispatch", lease: str = "30 s") -> tuple[uuid.UUID, int]:
+    def claim_action(
+        self, mode: str = "dispatch", lease: str = "30 s", repeated: bool = False
+    ) -> tuple[uuid.UUID, int]:
         """领取一个动作，断言一定能领到。
 
         Args:
             mode: `dispatch` 或 `reconcile`。
             lease: 租约时长。
+            repeated: 是否沿用上一次的编号。
 
         Returns:
             动作编号与代次。
@@ -241,8 +248,8 @@ class Kernel(Access):
         rows = self.query(
             "dev_executor",
             "SELECT action_id, lease_epoch FROM agentweft.claim_action('x', %s, %s, 'simulator', "
-            "%s::interval)",
-            *(mode, [self.operation], lease),
+            "%s::interval, %s)",
+            *(mode, [self.operation], lease, repeated),
         )
         assert rows, "没有可领取的动作"
         return rows[0][0], rows[0][1]
@@ -317,6 +324,19 @@ class Kernel(Access):
         """
         rows = self.owner("SELECT state FROM agentweft.actions WHERE action_id = %s", action_id)
         return str(rows[0][0])
+
+
+def wait_until_blocked(kernel: Kernel) -> None:
+    """等到有一条连接正在等待行锁，用来固定并发顺序。
+
+    Args:
+        kernel: 内核访问对象。
+    """
+    deadline = time.monotonic() + 5
+    statement = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+    while kernel.owner(statement) == [(0,)]:
+        assert time.monotonic() < deadline, "没有出现预期的锁等待"
+        time.sleep(0.01)
 
 
 def together(jobs: Sequence[Callable[[], object]]) -> list[object]:

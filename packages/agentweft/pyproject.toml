@@ -25,6 +25,8 @@ runtime = [
 ]
 # 自主节点。上游标注为 Beta，只允许适配层导入。
 agents = ["deepagents==0.7.56"]
+# 测试夹具。pixeltable-pgserver 自带 PostgreSQL 16 可执行文件，不依赖 Docker。不进入线上镜像。
+testing = ["pixeltable-pgserver==0.7.2", "pytest>=9,<10"]
 
 [project.scripts]
 agentweft = "agentweft.__main__:main"

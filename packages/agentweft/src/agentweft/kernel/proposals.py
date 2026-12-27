@@ -15,7 +15,7 @@ from agentweft.contracts import (
     Phase,
 )
 from agentweft.kernel.canonical import digest, to_json
-from agentweft.kernel.errors import denied, not_found
+from agentweft.kernel.errors import MisuseError, denied, not_found
 from agentweft.kernel.services import Services
 from agentweft.kernel.telemetry import Operation, current_trace_parent
 from agentweft.kernel.tools import Caller
@@ -68,7 +68,7 @@ async def propose(
                 instance_id=caller.instance.instance_id,
                 operation=action.name,
                 environment=caller.instance.actions[action.name].environment,
-                business_key=action.business_key(data),
+                business_key=_business_key(action, data),
                 params=params,
                 digest=digest(params),
                 resource_version=action.resource_version(data) if action.resource_version else None,
@@ -78,6 +78,30 @@ async def propose(
         )
         span.set_attribute("agentweft.action_id", str(ticket.action_id))
         return ticket
+
+
+def _business_key(action: Action[Any, Any], data: BaseModel) -> str:
+    """计算业务键，并拒绝不能用来去重的键。
+
+    Args:
+        action: 写动作声明。
+        data: 已校验的参数。
+
+    Returns:
+        业务键。
+
+    Raises:
+        MisuseError: 键为空，或两次计算的结果不同。
+    """
+    key = action.business_key(data)
+    if not key:
+        raise MisuseError(f"写动作 {action.name} 的 business_key 为空，不同的写入会被当成同一次")
+    if key != action.business_key(data):
+        raise MisuseError(
+            f"写动作 {action.name} 的 business_key 每次结果不同，重试会变成重复写入。"
+            "它不能包含时间或随机数"
+        )
+    return key
 
 
 async def read_receipt[Receipt: BaseModel](
@@ -95,10 +119,15 @@ async def read_receipt[Receipt: BaseModel](
         下游回执。
 
     Raises:
-        AgentWeftError: 动作不存在、尚未成功或已经失败。
+        AgentWeftError: 动作不存在、不是由当前用户提出、尚未成功或已经失败。
     """
-    record = await services.actions.get(caller.principal.tenant_id, ticket.action_id)
-    if record is None or record.operation != action.name:
+    principal = caller.principal
+    record = await services.actions.get(principal.tenant_id, ticket.action_id)
+    if (
+        record is None
+        or record.operation != action.name
+        or principal.subject_id not in record.proposers
+    ):
         raise not_found("写动作")
     if record.state is ActionState.SUCCEEDED:
         return action.receipt.model_validate(record.receipt)

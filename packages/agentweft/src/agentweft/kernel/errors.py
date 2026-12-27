@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pydantic import JsonValue
 
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase
+from agentweft.storage.documents import displayable
 
 
 class ConfigurationError(Exception):
@@ -18,6 +19,18 @@ class ConfigurationError(Exception):
         """
         super().__init__("\n".join(problems))
         self.problems = tuple(problems)
+
+
+class MisuseError(AgentWeftError):
+    """业务代码没有按约定使用框架。说明由框架写定，不含业务内容，因此可以原样返回给调用方。"""
+
+    def __init__(self, message: str) -> None:
+        """创建错误。
+
+        Args:
+            message: 哪里用错了，应当怎样写。
+        """
+        super().__init__(ErrorCode.INTERNAL, message, phase=Phase.RESULT)
 
 
 class Parked(BaseException):
@@ -74,7 +87,7 @@ def describe(error: AgentWeftError) -> dict[str, JsonValue]:
     """
     return {
         "code": error.code.value,
-        "message": str(error),
+        "message": displayable(str(error)),
         "phase": error.phase.value,
         "retryable": error.retryable,
         "upstream_status": error.upstream_status,

@@ -2,11 +2,15 @@
 
 import asyncio
 import dataclasses
+from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
 
+import httpx2
 import pytest
+from pydantic import BaseModel
 
+from agentweft.adapters.http import HttpTool
 from agentweft.contracts import (
     AgentWeftError,
     Application,
@@ -14,6 +18,8 @@ from agentweft.contracts import (
     CallContext,
     ErrorCode,
     Mode,
+    ModelReply,
+    ModelRequest,
     Phase,
     Run,
     Tool,
@@ -310,31 +316,43 @@ def test_two_models_of_one_service_share_its_limit(monkeypatch: pytest.MonkeyPat
     asyncio.run(scenario())
 
 
-def _generating_platform(model: ScriptedModel, tokens: int) -> tuple[Platform, list[InstanceEntry]]:
-    """装配一个只生成公告的应用。
+async def _write(run: Run, data: ArticleQuery) -> Notice:
+    """生成一份公告。
+
+    Args:
+        run: 运行接口。
+        data: 输入，不使用。
+
+    Returns:
+        公告。
+    """
+    return await run.generate(WRITER, [], Notice)
+
+
+def _generating_platform(
+    model: Any, tokens: int, handler: Any = _write, output: type[BaseModel] = Notice
+) -> tuple[Platform, list[InstanceEntry]]:
+    """装配一个只使用模型的应用。
 
     Args:
         model: 模型。
         tokens: 令牌预算。
+        handler: 业务入口。
+        output: 输出模型。
 
     Returns:
         平台与应用实例。
     """
-
-    async def write(run: Run, data: ArticleQuery) -> Notice:
-        """生成一份公告。"""
-        return await run.generate(WRITER, [], Notice)
-
     catalog = Catalog("1")
     catalog.add(
         Application(
             name="write",
             permission="use",
             input=ArticleQuery,
-            output=Notice,
-            handler=write,
+            output=output,
+            handler=handler,
             mode=Mode.INLINE,
-            budget=Budget(wall_s=5, tool_calls=1, model_tokens=tokens),
+            budget=Budget(wall_s=30, tool_calls=1, model_tokens=tokens),
             models=(WRITER,),
         )
     )
@@ -367,6 +385,42 @@ def test_malformed_model_output_is_corrected_then_rejected() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_model_failure_keeps_its_original_cause(streaming: bool) -> None:
+    """模型客户端已归一的错误原样抛出，原始原因仍可在排障时看到。"""
+    refused = ConnectionError("连接被拒绝")
+
+    class Broken:
+        """连接失败，并按约定转换成框架错误的模型。"""
+
+        async def complete(self, request: ModelRequest) -> ModelReply:
+            """抛出带有原始原因的框架错误。"""
+            raise AgentWeftError(
+                ErrorCode.UPSTREAM_UNAVAILABLE, "连不上", phase=Phase.UPSTREAM
+            ) from refused
+
+        async def stream(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
+            """第一段就失败。"""
+            yield await self.complete(request)
+
+    async def ask(run: Run, data: ArticleQuery) -> Articles:
+        """调用一次模型。"""
+        if streaming:
+            async for _ in run.stream(WRITER, []):
+                pass
+        await run.generate(WRITER, [], Notice)
+        return Articles(items=[])
+
+    async def scenario() -> None:
+        """执行一次。"""
+        platform, entries = _generating_platform(Broken(), 100, ask, Articles)
+        call = (await Bench.create(platform, entries)).invoke("write", {}, Users({}).principal("u"))
+        error = await rejected(call)
+        assert (error.code, error.__cause__) == (ErrorCode.UPSTREAM_UNAVAILABLE, refused)
+
+    asyncio.run(scenario())
+
+
 def test_token_budget_stops_further_model_calls() -> None:
     """令牌用完后不再调用模型。"""
 
@@ -387,3 +441,73 @@ def test_limits_smaller_than_process_count_fail_at_startup() -> None:
     """并发上限分不到每个进程时，启动即失败并指出名称。"""
     with pytest.raises(ConfigurationError, match=r"probe\.v1"):
         _single_tool_platform(None, Budget(wall_s=1, tool_calls=1), max_concurrency=1, replicas=2)
+
+
+@pytest.mark.parametrize(
+    ("question", "code"), [("等待", ErrorCode.UPSTREAM_TIMEOUT), ("提前结束", None)]
+)
+def test_stalled_or_abandoned_stream_is_noticed(question: str, code: ErrorCode | None) -> None:
+    """模型停住不动时按单次时限报错，不必等到总时限；没有得到用量的调用单独计数。"""
+
+    class Stalling:
+        """输出一段文字之后不再有任何输出的模型。"""
+
+        async def stream(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
+            """输出一段后停住。"""
+            yield ModelReply("开头")
+            await asyncio.sleep(60)
+
+    meters: list[Any] = []
+
+    async def talk(run: Any, data: ArticleQuery) -> Articles:
+        """读取模型输出，按输入决定是否提前结束。"""
+        meters.append(run.caller.meter)
+        async for _ in run.stream(WRITER, []):
+            if data.keyword == "提前结束":
+                break
+        return Articles(items=[])
+
+    async def scenario() -> None:
+        """单次时限 0.2 秒，总时限 30 秒。"""
+        platform, entries = _generating_platform(Stalling(), 100, talk, Articles)
+        entries[0].config["models"]["writer"]["timeout_s"] = 0.2
+        bench = await Bench.create(platform, entries)
+        call = bench.invoke("write", {"keyword": question}, Users({}).principal("u"))
+        async with asyncio.timeout(3):
+            if code:
+                assert (await rejected(call)).code is code
+            else:
+                await call
+        assert meters[0].unreported_calls == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts"), [(httpx2.RemoteProtocolError, 2), (httpx2.ConnectError, 1)]
+)
+def test_dropped_connection_is_retried_once(failure: type[httpx2.HTTPError], attempts: int) -> None:
+    """复用的空闲连接恰好被下游关闭时，只读工具重试一次；连不上则直接报告，不重复等待。"""
+    seen: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        """第一次失败，之后成功。"""
+        seen.append(request)
+        if len(seen) == 1:
+            raise failure("断开")
+        return httpx2.Response(200, json={"items": []})
+
+    async def scenario() -> None:
+        """调用一次工具。"""
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        tool: Any = HttpTool(client, "http://downstream/search")
+        platform, entries = _single_tool_platform(tool, Budget(wall_s=5, tool_calls=1))
+        bench = await Bench.create(platform, entries)
+        call = bench.invoke("probe", {}, Users({}).principal("u"))
+        if attempts == 1:
+            assert (await rejected(call)).code is ErrorCode.UPSTREAM_UNAVAILABLE
+        else:
+            await call
+        assert len(seen) == attempts
+
+    asyncio.run(scenario())

@@ -32,7 +32,7 @@ from agentweft.server.app import create_app
 from agentweft.storage.control import ControlStore
 from agentweft.storage.database import Database
 from agentweft.testing.users import Users
-from tools.localpg import LocalPostgres
+from agentweft.testing.postgres import LocalPostgres
 
 ROUNDS, REQUESTS, WARMUP = 16, 400, 300
 # 自由度 15 的 t 分布单侧 95% 分位数。

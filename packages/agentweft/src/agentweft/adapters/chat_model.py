@@ -23,6 +23,7 @@ from agentweft.contracts import (
     Run,
     ToolCallRequest,
 )
+from agentweft.kernel.errors import MisuseError
 from agentweft.kernel.models import Prompt
 from agentweft.kernel.scope import RunScope
 
@@ -116,12 +117,11 @@ class KernelChatModel(BaseChatModel):
             已绑定工具的模型。
 
         Raises:
-            RuntimeError: 出现未声明的工具，通常是上游新增了默认工具。
+            MisuseError: 出现未声明的工具，通常是上游新增了默认工具。
         """
         definitions = [convert_to_openai_tool(item) for item in tools]
-        extra = _names(definitions) - (self.allowed or _names(definitions))
-        if extra:
-            raise RuntimeError(f"Agent 出现未声明的工具: {sorted(extra)}")
+        if self.allowed is not None and (extra := _names(definitions) - self.allowed):
+            raise MisuseError(f"Agent 出现未声明的工具: {sorted(extra)}")
         return self.bind(tools=definitions, tool_required=tool_choice in ("any", "required"))
 
     def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:

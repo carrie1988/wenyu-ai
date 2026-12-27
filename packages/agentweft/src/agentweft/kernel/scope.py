@@ -1,5 +1,6 @@
 """`Run` 接口的实现。每次执行新建一个，业务代码只能通过它使用平台能力。"""
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ from agentweft.contracts import (
     Tool,
 )
 from agentweft.kernel.conversation import Conversation
-from agentweft.kernel.errors import denied, disabled
+from agentweft.kernel.errors import MisuseError, denied, disabled, not_found
 from agentweft.kernel.models import Prompt
 from agentweft.kernel.proposals import propose, read_receipt
 from agentweft.kernel.publishing import BUSINESS_KINDS, Publisher
@@ -43,13 +44,27 @@ class Tenure:
         lease: 租约。
         lease_s: 租约时长，单位秒。
         carried: 跨执行保存的数据：`usage` 用量、`skills` 固定的版本、`failures` 连续失败次数。
+        valid_until: 租约的有效期，使用事件循环时钟，每次续租后更新。
         flow_started: 本次执行是否已经启动流程。一个任务只能有一个流程。
     """
 
     lease: Lease
     lease_s: float
     carried: dict[str, Any]
+    valid_until: float
     flow_started: bool = False
+
+    def remaining_s(self) -> float:
+        """计算租约还有多久失效。
+
+        Returns:
+            剩余秒数，已失效为 0。
+        """
+        return max(0.0, self.valid_until - asyncio.get_running_loop().time())
+
+    def forget_failures(self) -> None:
+        """清零失败次数。任务有了新进展，之前的失败不再算作连续。"""
+        self.carried.pop("failures", None)
 
 
 @dataclass(slots=True)
@@ -119,11 +134,11 @@ class RunScope:
             已校验的参数。
 
         Raises:
-            TypeError: 与应用声明的参数模型不一致。
+            MisuseError: 与应用声明的参数模型不一致。
         """
         value = self.caller.instance.settings
         if not isinstance(value, model):
-            raise TypeError(f"应用声明的参数模型不是 {model.__name__}")
+            raise MisuseError(f"应用声明的参数模型不是 {model.__name__}，请在 settings 中声明它")
         return value
 
     async def call[In: BaseModel, Out: BaseModel](self, tool: Tool[In, Out], data: In) -> Out:
@@ -236,10 +251,16 @@ class RunScope:
 
         Yields:
             任务事件。
+
+        Raises:
+            AgentWeftError: 任务不存在，或不是由当前用户启动。
         """
+        principal = self.caller.principal
+        view = await self.services.views.get(principal.tenant_id, ticket.run_id)
+        if view is None or view.subject_id != principal.subject_id:
+            raise not_found("任务")
         limit_s = min(timeout_s, self.caller.meter.remaining_s())
-        tenant_id = self.caller.principal.tenant_id
-        feed = self.services.feed.follow(tenant_id, ticket.run_id, timeout_s=limit_s)
+        feed = self.services.feed.follow(principal.tenant_id, ticket.run_id, timeout_s=limit_s)
         async with contextlib.aclosing(feed) as events:
             async for event in events:
                 if event is not None:
@@ -253,10 +274,11 @@ class RunScope:
             payload: 事件内容。
 
         Raises:
-            ValueError: 该类型只能由框架产生。
+            MisuseError: 该类型只能由框架产生。
         """
         if kind not in BUSINESS_KINDS:
-            raise ValueError(f"业务代码不能发送 {kind.value} 事件")
+            allowed = "、".join(sorted(item.value for item in BUSINESS_KINDS))
+            raise MisuseError(f"业务代码不能发送 {kind.value} 事件，可用的类型: {allowed}")
         await self.publisher.publish(kind, payload)
 
     async def skill(self, ref: str) -> SkillSnapshot:

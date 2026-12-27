@@ -264,3 +264,8 @@ def test_command_line_exit_codes(tmp_path: Path) -> None:
     assert (code, "notice-ask-model：通过" in text) == (0, True)
     assert command("consistency", directory, "sources", "real-sources")[0] == 0
     assert command("freeze", "examples.notices.platform:USERS", directory)[0] == 3
+    # 参数写错或意外异常不能被当成“待验证”（2）或“不通过”（1）。
+    assert command("report")[0] == 3
+    (tmp_path / "e" / "plan.json").write_bytes(b"\xff")
+    assert command("report", name, directory)[0] == 3
+    assert command("--help")[0] == 0

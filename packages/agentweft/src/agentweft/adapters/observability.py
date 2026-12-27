@@ -75,16 +75,18 @@ class JsonFormatter(logging.Formatter):
         return self.redact(json.dumps(content, ensure_ascii=False))
 
 
-def configure_logging(secrets: Iterable[str] = (), level: int = logging.INFO) -> None:
+def configure_logging(secrets: Iterable[str] = (), level: str = "INFO") -> None:
     """把根日志改为单行 JSON，输出到标准错误。
 
     Args:
         secrets: 需要遮盖的凭据。
-        level: 最低级别。
+        level: 框架日志的最低级别。DEBUG 会输出意外错误的完整说明，其中可能有业务正文，
+            不得在线上使用。
     """
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter(Redactor(secrets)))
-    logging.basicConfig(level=level, handlers=[handler], force=True)
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    logging.getLogger("agentweft").setLevel(level)
 
 
 def configure_export(

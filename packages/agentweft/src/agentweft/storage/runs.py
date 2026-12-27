@@ -3,7 +3,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
@@ -12,6 +12,9 @@ from pydantic import JsonValue
 from agentweft.contracts import Principal, RunEvent, RunTicket
 from agentweft.storage.database import Database
 
+# 任务的终态。
+type FinalState = Literal["succeeded", "failed", "cancelled"]
+
 
 @dataclass(frozen=True, slots=True)
 class Lease:
@@ -19,12 +22,12 @@ class Lease:
 
     Attributes:
         tenant_id: 租户编号。
-        run_id: 任务编号。
+        target_id: 被领取的任务或写动作的编号。
         epoch: 租约代次。
     """
 
     tenant_id: str
-    run_id: UUID
+    target_id: UUID
     epoch: int
 
 
@@ -102,11 +105,14 @@ class RunStore:
         )
         return RunTicket(rows[0]["run_id"], rows[0]["created"])
 
-    async def claim(self, worker: str, releases: Sequence[str], lease_s: float) -> Lease | None:
+    async def claim(
+        self, claim: str, repeated: bool, releases: Sequence[str], lease_s: float
+    ) -> Lease | None:
         """领取一个任务。
 
         Args:
-            worker: 执行者名称，用于排障。
+            claim: 领取编号，以执行者名称开头。
+            repeated: 是否沿用上一次的编号，取回没有收到应答的领取。
             releases: 本进程能执行的发布版本。
             lease_s: 租约时长，单位秒。
 
@@ -114,8 +120,8 @@ class RunStore:
             执行权；没有可领取的任务时为 None。
         """
         rows = await self.database.call(
-            "SELECT * FROM agentweft.claim_run(%s, %s, make_interval(secs => %s))",
-            *(worker, list(releases), lease_s),
+            "SELECT * FROM agentweft.claim_run(%s, %s, make_interval(secs => %s), %s)",
+            *(claim, list(releases), lease_s, repeated),
         )
         if not rows:
             return None
@@ -134,7 +140,7 @@ class RunStore:
             await self.database.call(
                 "SELECT subject_id, auth_ref, instance_id, input, carried, trace_parent "
                 "FROM agentweft.runs WHERE tenant_id = %s AND run_id = %s",
-                *(lease.tenant_id, lease.run_id),
+                *(lease.tenant_id, lease.target_id),
             )
         )[0]
         principal = Principal(lease.tenant_id, row["subject_id"], row["auth_ref"])
@@ -155,20 +161,23 @@ class RunStore:
         """
         rows = await self.database.call(
             "SELECT agentweft.renew_run(%s, %s, %s, make_interval(secs => %s), %s) AS cancelled",
-            *(lease.tenant_id, lease.run_id, lease.epoch, lease_s, Jsonb(carried)),
+            *(lease.tenant_id, lease.target_id, lease.epoch, lease_s, Jsonb(carried)),
         )
         return bool(rows[0]["cancelled"])
 
-    async def append(self, lease: Lease, events: Sequence[Mapping[str, JsonValue]]) -> None:
+    async def append(
+        self, lease: Lease, batch: UUID, events: Sequence[Mapping[str, JsonValue]]
+    ) -> None:
         """追加一批事件。
 
         Args:
             lease: 执行权。
+            batch: 批次编号。没有收到应答时用原编号重发，已经写入的不会重复。
             events: 事件列表，每项包含 `kind` 与 `payload`。
         """
         await self.database.call(
-            "SELECT agentweft.append_events(%s, %s, %s, %s)",
-            *(lease.tenant_id, lease.run_id, lease.epoch, Jsonb(list(events))),
+            "SELECT agentweft.append_events(%s, %s, %s, %s, %s)",
+            *(lease.tenant_id, lease.target_id, lease.epoch, batch, Jsonb(list(events))),
         )
 
     async def park(
@@ -183,7 +192,7 @@ class RunStore:
         """
         await self.database.call(
             "SELECT agentweft.park_run(%s, %s, %s, %s, %s)",
-            *(lease.tenant_id, lease.run_id, lease.epoch, Jsonb(list(waits)), Jsonb(carried)),
+            *(lease.tenant_id, lease.target_id, lease.epoch, Jsonb(list(waits)), Jsonb(carried)),
         )
 
     async def requeue(self, lease: Lease, delay_s: float, carried: Mapping[str, Any]) -> None:
@@ -196,13 +205,13 @@ class RunStore:
         """
         await self.database.call(
             "SELECT agentweft.requeue_run(%s, %s, %s, make_interval(secs => %s), %s)",
-            *(lease.tenant_id, lease.run_id, lease.epoch, delay_s, Jsonb(carried)),
+            *(lease.tenant_id, lease.target_id, lease.epoch, delay_s, Jsonb(carried)),
         )
 
     async def finish(
         self,
         lease: Lease,
-        state: str,
+        state: FinalState,
         output: JsonValue,
         error: Mapping[str, JsonValue] | None,
         carried: Mapping[str, Any],
@@ -211,14 +220,14 @@ class RunStore:
 
         Args:
             lease: 执行权。
-            state: `succeeded`、`failed` 或 `cancelled`。
+            state: 终态。
             output: 成功时的结果。
             error: 失败时的错误。
             carried: 内核数据，保留作为用量记录。
         """
         await self.database.call(
             "SELECT agentweft.finish_run(%s, %s, %s, %s, %s, %s, %s)",
-            *(lease.tenant_id, lease.run_id, lease.epoch, state),
+            *(lease.tenant_id, lease.target_id, lease.epoch, state),
             *(Jsonb(output) if state == "succeeded" else None, Jsonb(error) if error else None),
             Jsonb(carried),
         )
@@ -235,7 +244,7 @@ class RunStore:
         rows = await self.database.call(
             "SELECT wait_id, value FROM agentweft.run_waits "
             "WHERE tenant_id = %s AND run_id = %s AND resolved_at IS NOT NULL",
-            *(lease.tenant_id, lease.run_id),
+            *(lease.tenant_id, lease.target_id),
         )
         return {row["wait_id"]: row["value"] for row in rows}
 

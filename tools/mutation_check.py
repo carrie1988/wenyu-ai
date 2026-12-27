@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # 框架源码目录，相对仓库根。
 SOURCE = Path("packages/agentweft/src")
 # 参与检查的测试，全部只依赖数据库。
-TARGETS = ("tests/test_runs.py", "tests/test_actions.py")
+TARGETS = (
+    "tests/test_runs.py",
+    "tests/test_actions.py",
+    "tests/test_shared_actions.py",
+    "tests/test_publishing.py",
+)
 # 同时运行的副本数，每个副本启动一个临时数据库。
 PARALLEL = 4
 
@@ -73,8 +78,8 @@ MUTANTS = (
     ),
     Mutant("失联动作直接重发", "'unknown', 'system',\n", "'approved', 'system',\n"),
     Mutant("采用迟到的结果", "IF v_action.lease_epoch <> p_epoch OR ", "IF "),
-    Mutant("允许自批", "AND NOT v_approval.allow_self)", "AND false)"),
-    Mutant("审批不核对摘要", "OR v_approval.params_digest <> p_digest\n", "\n"),
+    Mutant("允许自批", "AND NOT v_approval.allow_self THEN", "AND false THEN"),
+    Mutant("审批不核对摘要", "IF v_approval.params_digest <> p_digest THEN", "IF false THEN"),
     Mutant("停用开关不生效", "p_mode = 'reconcile' OR NOT EXISTS", "true OR NOT EXISTS"),
     Mutant(
         "接口角色可读全部租户",
@@ -92,7 +97,91 @@ MUTANTS = (
         "CONTINUE WHEN v_run.finished;",
         "CONTINUE WHEN v_run.finished OR NOT v_final;",
     ),
-    Mutant("崩溃任务无限接管", "IF v_run.takeovers >= p_max_takeovers THEN", "IF false THEN"),
+    Mutant("进入等待前不锁定动作", "ORDER BY action_id FOR KEY SHARE;", "ORDER BY action_id;"),
+    Mutant(
+        "领取跳过正要被等待的动作",
+        "LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED",
+        "LIMIT 1 FOR UPDATE SKIP LOCKED",
+    ),
+    Mutant("重放不认加入过的动作", "AND (p.own OR a.state NOT IN", "AND (a.state NOT IN"),
+    Mutant(
+        "取消他人仍需要的动作",
+        "AND e.detail ->> 'run_id' IS DISTINCT FROM p_run::text\n",
+        "AND false\n",
+    ),
+    Mutant("无人需要的动作继续执行", "AND r.cancel_requested_at IS NULL)", ")"),
+    Mutant("重发的事件写入两次", "AND last_batch IS DISTINCT FROM p_batch\n", "\n"),
+    Mutant("崩溃任务无限接管", "ELSIF v_run.takeovers >= p_max_takeovers THEN", "ELSIF false THEN"),
+    Mutant(
+        "有新进展时不清零接管次数",
+        "SET takeovers = 0\n     WHERE",
+        "SET takeovers = takeovers\n     WHERE",
+    ),
+    Mutant(
+        "接手已请求取消的任务",
+        "IF v_run.cancel_requested_at IS NOT NULL THEN",
+        "IF v_run.takeovers < 0 THEN",
+    ),
+    Mutant(
+        "进入等待时忽略取消",
+        "IF lock_lease(p_tenant, p_run, p_epoch) THEN\n"
+        "        PERFORM end_run(p_tenant, p_run, 'cancelled', p_carried => p_carried);\n"
+        "        RETURN 'cancelled';",
+        "IF lock_lease(p_tenant, p_run, p_epoch) AND false THEN\n        RETURN 'cancelled';",
+    ),
+    Mutant(
+        "重新排队时忽略取消",
+        "IF lock_lease(p_tenant, p_run, p_epoch) THEN\n"
+        "        PERFORM end_run(p_tenant, p_run, 'cancelled', p_carried => p_carried);\n"
+        "        RETURN;",
+        "IF lock_lease(p_tenant, p_run, p_epoch) AND false THEN\n        RETURN;",
+    ),
+    Mutant(
+        "取消引起的错误记为失败",
+        "IF lock_lease(p_tenant, p_run, p_epoch) AND p_state = 'failed' THEN",
+        "IF lock_lease(p_tenant, p_run, p_epoch) AND false THEN",
+    ),
+    Mutant(
+        "取消后仍可登记新动作",
+        "AND r.cancel_requested_at IS NOT NULL) THEN",
+        "AND false) THEN",
+    ),
+    Mutant(
+        "取消漏掉刚登记的动作",
+        "PERFORM cancel_actions(p_tenant, p_run, p_subject);\n    RETURN v_state;",
+        "RETURN v_state;",
+    ),
+    Mutant(
+        "不能取回没有收到应答的任务",
+        "WHERE r.state = 'running' AND r.lease_owner = p_claim\n",
+        "WHERE false\n",
+    ),
+    Mutant(
+        "取回任务时不核对编号",
+        "WHERE r.state = 'running' AND r.lease_owner = p_claim\n",
+        "WHERE r.state = 'running' AND r.release_id = ANY (p_releases)\n",
+    ),
+    Mutant(
+        "取回任务时不续租",
+        "UPDATE runs r SET lease_until = clock_timestamp() + p_lease\n",
+        "UPDATE runs r SET lease_until = r.lease_until\n",
+    ),
+    Mutant(
+        "取回动作时不核对阶段",
+        "WHERE a.state = CASE p_mode WHEN 'dispatch' THEN 'dispatching'\n"
+        "                                     WHEN 'reconcile' THEN 'unknown' END\n",
+        "WHERE a.state IN ('dispatching', 'unknown')\n",
+    ),
+    Mutant(
+        "取回动作时不续租",
+        "UPDATE actions a SET lease_until = clock_timestamp() + p_lease\n",
+        "UPDATE actions a SET lease_until = a.lease_until\n",
+    ),
+    Mutant(
+        "已离开等待的任务占满定时器名额",
+        "AND w.due_at <= clock_timestamp() AND x.state = 'waiting'",
+        "AND w.due_at <= clock_timestamp()",
+    ),
 )
 
 

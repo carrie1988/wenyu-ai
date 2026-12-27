@@ -59,6 +59,15 @@ class ApprovalPolicy:
     ttl_s: int = 3600
     allow_self: bool = False
 
+    def __post_init__(self) -> None:
+        """检查审批角色。
+
+        Raises:
+            ValueError: 需要角色批准却没有填写角色，这样的动作永远无法批准。
+        """
+        if self.mode is ApprovalMode.ROLE and not self.role:
+            raise ValueError("ApprovalMode.ROLE 必须同时填写 role")
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Action[In: BaseModel, Receipt: BaseModel]:

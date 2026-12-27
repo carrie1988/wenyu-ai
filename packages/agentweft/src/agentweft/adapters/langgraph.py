@@ -13,6 +13,7 @@ from typing import Any, Literal, cast
 from uuid import UUID
 
 from langchain_core.runnables import Runnable, RunnableConfig
+from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
 from langgraph.graph import StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -32,7 +33,7 @@ from agentweft.contracts import (
     Run,
     TimerWait,
 )
-from agentweft.kernel.errors import Parked
+from agentweft.kernel.errors import MisuseError, Parked
 from agentweft.kernel.scope import RunScope, Tenure
 from agentweft.kernel.telemetry import Telemetry
 
@@ -72,7 +73,7 @@ async def run_flow[S: BaseModel](
     Raises:
         AgentWeftError: 节点失败或步数超限。
         Parked: 流程需要等待，由 Worker 处理，业务代码不得捕获。
-        RuntimeError: 同一任务启动了两个流程。
+        MisuseError: 同一任务启动了两个流程。
     """
     observed = _observed(graph, scope_of(run).services.telemetry)
     compiled = observed.compile(checkpointer=checkpoints(run))
@@ -100,9 +101,11 @@ def checkpoints(run: Run) -> FencedCheckpointSaver | Literal[False]:
         return False
     if scope.services.checkpoints is None:
         raise RuntimeError("当前进程没有配置检查点数据库")
-    lease = scope.tenure.lease
-    pool = scope.services.checkpoints.pool
-    return FencedCheckpointSaver(pool, lease.tenant_id, lease.run_id, lease.epoch)
+    tenure, database = scope.tenure, scope.services.checkpoints
+    lease = tenure.lease
+    return FencedCheckpointSaver(
+        database, lease.tenant_id, lease.target_id, lease.epoch, tenure.forget_failures
+    )
 
 
 async def run_graph(
@@ -124,7 +127,7 @@ async def run_graph(
     Raises:
         AgentWeftError: 节点失败或步数超限。
         Parked: 图需要等待，由 Worker 处理，业务代码不得捕获。
-        RuntimeError: 同一任务启动了两个流程。
+        MisuseError: 同一任务启动了两个流程。
     """
     scope = scope_of(run)
     context = FlowContext(run)
@@ -193,16 +196,16 @@ async def _resume(
 
     Raises:
         Parked: 流程需要等待。
-        RuntimeError: 重复启动，或图没有使用当前任务的检查点。
+        MisuseError: 重复启动，或图没有使用当前任务的检查点。
     """
     if tenure.flow_started:
-        raise RuntimeError("一个长任务只能执行一个流程，请把两个流程合并")
+        raise MisuseError("一个长任务只能执行一个流程，请把两个流程合并")
     tenure.flow_started = True
     saver, lease = graph.checkpointer, tenure.lease
-    owner = (lease.run_id, lease.epoch)
+    owner = (lease.target_id, lease.epoch)
     if not isinstance(saver, FencedCheckpointSaver) or (saver.run_id, saver.epoch) != owner:
-        raise RuntimeError("请为每次执行创建图，并传入 checkpointer=checkpoints(run)")
-    config = {**config, "configurable": {"thread_id": str(lease.run_id)}}
+        raise MisuseError("请为每次执行创建图，并传入 checkpointer=checkpoints(run)")
+    config = {**config, "configurable": {"thread_id": str(lease.target_id)}}
     snapshot = await graph.aget_state(config)
     entry: Any = state
     if snapshot.created_at is not None:
@@ -246,7 +249,7 @@ def _wait_item(item: Interrupt) -> dict[str, JsonValue]:
         等待条件，编号使用中断编号。标准中断的内容放在 `detail.request` 中，由客户端展示。
 
     Raises:
-        TypeError: 中断没有说明期望的输入格式。
+        MisuseError: 中断没有说明期望的输入格式。
     """
     value = item.value
     if item.response_schema:
@@ -254,7 +257,7 @@ def _wait_item(item: Interrupt) -> dict[str, JsonValue]:
         detail = {"prompt": prompt, "schema": item.response_schema, "request": value}
         return {"wait_id": item.id, "kind": "input", "detail": cast(JsonValue, detail)}
     if not isinstance(value, dict) or value.get("kind") not in ("action", "timer", "input"):
-        raise TypeError("请使用等待函数，或为 interrupt 指定 response_schema")
+        raise MisuseError("请使用等待函数，或为 interrupt 指定 response_schema")
     return {
         "wait_id": item.id,
         "kind": value["kind"],
@@ -286,10 +289,10 @@ def wait_until(run: Run, moment: datetime) -> None:
         moment: 唤醒时刻，必须带时区。
 
     Raises:
-        ValueError: 时刻没有时区。
+        MisuseError: 时刻没有时区。
     """
     if moment.tzinfo is None:
-        raise ValueError("唤醒时刻必须带时区")
+        raise MisuseError("唤醒时刻必须带时区，例如 datetime.now(UTC)")
     _wait(run, TimerWait(due_at=moment))
 
 
@@ -323,8 +326,13 @@ def _wait(run: Run, condition: BaseModel) -> Any:
 
     Raises:
         AgentWeftError: 当前是短请求。
+        MisuseError: 不在流程节点中。
     """
     scope_of(run).require_tenure("等待")
+    try:
+        get_config()
+    except RuntimeError:
+        raise MisuseError("等待函数只能在流程节点中调用，请用 run_flow 执行流程") from None
     return interrupt(condition.model_dump(mode="json", by_alias=True))["value"]
 
 

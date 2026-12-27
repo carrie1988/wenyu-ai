@@ -27,6 +27,7 @@ from agentweft.contracts import (
     Run,
     Tool,
 )
+from agentweft.kernel.errors import MisuseError
 from agentweft.kernel.scope import RunScope
 
 # 只允许使用声明过的工具的配置名称。
@@ -109,7 +110,7 @@ async def run_agent[Out: BaseModel](
 
     Raises:
         AgentWeftError: 被拒绝、预算用尽、步数超限或模型失败。
-        ValueError: 声明有问题：名称重复，缺少说明，或工具没有 `model_view`。
+        MisuseError: 声明有问题：名称重复，缺少说明，或工具没有 `model_view`。
     """
     scope = scope_of(run)
     tickets: list[ActionTicket] = []
@@ -117,7 +118,7 @@ async def run_agent[Out: BaseModel](
     tools += [_write_tool(scope, action, tickets) for action in spec.actions]
     allowed = frozenset(tool.name for tool in tools) | {spec.output.__name__}
     if len(allowed) != len(tools) + 1:
-        raise ValueError("工具、写动作或输出模型的名称重复")
+        raise MisuseError("工具、写动作或输出模型的名称重复")
     model = kernel_model(run, spec.role, _PROFILE, allowed=allowed)
     agent: Any = create_deep_agent(
         model=model,
@@ -166,11 +167,11 @@ def _read_tool(scope: RunScope, tool: Tool[Any, Any]) -> BaseTool:
         Agent 使用的工具，返回内容经过 `model_view`。
 
     Raises:
-        ValueError: 工具没有声明用途说明或模型可见的内容。
+        MisuseError: 工具没有声明用途说明或模型可见的内容。
     """
     view = tool.model_view
     if view is None or not tool.description:
-        raise ValueError(f"工具 {tool.name} 缺少 model_view 或 description，不能交给 Agent")
+        raise MisuseError(f"工具 {tool.name} 缺少 model_view 或 description，不能交给 Agent")
 
     async def call(**arguments: Any) -> str:
         """校验参数并调用工具。"""
@@ -201,10 +202,10 @@ def _write_tool(scope: RunScope, action: Action[Any, Any], tickets: list[ActionT
         Agent 使用的工具。
 
     Raises:
-        ValueError: 写动作没有用途说明。
+        MisuseError: 写动作没有用途说明。
     """
     if not action.description:
-        raise ValueError(f"写动作 {action.name} 缺少 description，不能交给 Agent")
+        raise MisuseError(f"写动作 {action.name} 缺少 description，不能交给 Agent")
 
     async def call(**arguments: Any) -> str:
         """校验参数并登记意图。"""

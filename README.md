@@ -10,6 +10,7 @@
 | 前端与接入方 | [接口与契约](docs/03-接口与契约设计.md)，或运行后打开 http://127.0.0.1:8720/docs |
 | 运维与安全 | [部署、安全与运维](docs/06-部署安全与运维设计.md)、[可观测性](docs/07-可观测性设计.md) |
 | 测试与评测 | [评测体系](docs/08-评测体系设计.md) |
+| 框架研发与评审人 | [合入门禁](docs/09-合入门禁.md) |
 
 **当前阶段**：框架、评测包、两个示例和本地开发环境已实现并通过自动化测试。尚未在公司环境运行，没有接入真实业务，详见[验收状态](docs/02-验收目标.md)第 8 节。
 
@@ -20,7 +21,7 @@
 ```bash
 just setup    # 安装开发环境
 just up       # 启动数据库、下游模拟器、接口、Worker 与执行器，运行公告示例
-just check    # 合并前的全部检查，约半分钟
+just check    # 每次提交前的检查，约 40 秒
 ```
 
 企业网络需要代理时，设置 `HTTPS_PROXY` 后再执行 `just setup`。
@@ -62,7 +63,9 @@ $SIM http://sim/_sim/records
 | `just psql` | 进入本地数据库 |
 | `just fix` | 整理格式和导入顺序 |
 | `just test [参数]` | 运行测试，使用独立的临时数据库，不依赖 `just up` |
+| `just gate` | 合入主分支前的全部检查，约 3 分钟，见[合入门禁](docs/09-合入门禁.md) |
 | `just mutation` | 逐个改坏数据库函数的关键逻辑，确认测试能发现 |
+| `just performance` | 与主分支交替测量，确认没有变慢 |
 
 运行自己的应用：设置环境变量 `AGENTWEFT_PLATFORM` 与 `AGENTWEFT_INSTANCES` 后执行 `just up`。
 
@@ -84,7 +87,7 @@ $SIM http://sim/_sim/records
 | [examples/coding](examples/coding) | 编程 Agent 示例 |
 | [simulators](simulators/src/downstream_sim) | 下游模拟器，支持故障注入 |
 | [tests](tests) | 测试 |
-| [tools](tools) | 本地环境、代码门禁、变异检查 |
+| [tools](tools) | 本地环境、合入门禁、变异检查 |
 | [workers/coding](workers/coding) | dcode 的独立环境。编程示例已改为直接使用 Deep Agents，不再依赖它 |
 | [docs](docs) | 设计文档、实验记录与参考资料 |
 
@@ -92,4 +95,4 @@ $SIM http://sim/_sim/records
 
 ## 代码要求
 
-由 `just check` 强制执行：文件不超过 600 行，类不超过 100 行，函数不超过 60 行，决策复杂度不超过 12；模块、类、字段、参数、返回值和常量都要有说明；类型检查使用严格模式；依赖方向见 [pyproject.toml](pyproject.toml) 中的 `importlinter`。
+九项指标与执行方法见[合入门禁](docs/09-合入门禁.md)。由 `just check` 强制执行：文件不超过 600 行，类不超过 100 行，函数不超过 60 行，决策复杂度不超过 12；模块、类、字段、参数、返回值和常量都要有说明；类型检查使用严格模式；依赖方向见 [pyproject.toml](pyproject.toml) 中的 `importlinter`。

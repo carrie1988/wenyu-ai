@@ -37,8 +37,6 @@ class ErrorCode(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"
     # 任务被取消。
     CANCELLED = "cancelled"
-    # 执行者租约已失效，只在平台内部使用，不返回给调用方。
-    LEASE_LOST = "lease_lost"
     # 未分类的平台内部错误。
     INTERNAL = "internal"
 

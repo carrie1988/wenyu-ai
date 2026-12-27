@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.quality_gate import Module, check_module, main
+from tools.quality_gate import MAX_EXEMPTIONS, Module, check_module, main
 
 
 def problems(tmp_path: Path, source: str) -> list[str]:
@@ -74,6 +74,16 @@ def test_limits_are_exact(tmp_path: Path, source: str, blocked: bool) -> None:
 def test_missing_explanations_are_blocked(tmp_path: Path, source: str) -> None:
     """模块、变量、函数、参数、返回值、类与字段缺少说明时都会阻断。"""
     assert problems(tmp_path, source)
+
+
+@pytest.mark.parametrize(("count", "blocked"), [(MAX_EXEMPTIONS, 0), (MAX_EXEMPTIONS + 1, 1)])
+def test_exemptions_cannot_grow(tmp_path: Path, count: int, blocked: int) -> None:
+    """框架源码中的豁免标记超过上限时阻断，其他目录不受影响。"""
+    for folder, expected in (("packages", blocked), ("examples", 0)):
+        path = tmp_path / folder / "sample.py"
+        path.parent.mkdir()
+        path.write_text('"""示例。"""\n' + "print(1)  # noqa: T201\n" * count, "utf-8")
+        assert main([str(path)]) == expected
 
 
 def test_empty_scope_is_not_a_pass(tmp_path: Path) -> None:

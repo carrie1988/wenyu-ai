@@ -10,10 +10,10 @@ from fastapi import APIRouter, Depends, Header
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, JsonValue
 
-from agentweft.contracts import AgentWeftError, ErrorCode, Phase, Principal
+from agentweft.contracts import AgentWeftError, ErrorCode, Phase
 from agentweft.kernel.errors import not_found
 from agentweft.kernel.telemetry import trace_id
-from agentweft.server.backend import Backend, CurrentBackend, CurrentUser
+from agentweft.server.backend import CurrentBackend, CurrentUser
 from agentweft.storage.runs import RunView
 
 router = APIRouter(prefix="/v1/runs/{run_id}", tags=["长任务"])
@@ -65,20 +65,8 @@ async def _followable_run(run_id: UUID, backend: CurrentBackend, user: CurrentUs
         任务内容。
     """
     view = await backend.visible_run(user, run_id)
-    await _require_access(backend, user, view.instance_id)
+    await backend.usable_instance(user, view.instance_id)
     return view
-
-
-async def _require_access(backend: Backend, user: Principal, instance: str) -> None:
-    """确认主体仍有权使用该应用。
-
-    Args:
-        backend: 接口依赖。
-        user: 当前主体。
-        instance: 应用实例编号。
-    """
-    application = backend.services.directory.find(user.tenant_id, instance).application
-    await backend.services.access.require(user, application.permission)
 
 
 @router.get("/events", response_class=EventSourceResponse)
@@ -99,14 +87,17 @@ async def follow_run(
     Yields:
         事件，序号连续。
     """
-    feed = backend.services.feed.follow(user.tenant_id, view.run_id, last_event_id)
+    finished = view.finished_at is not None
+    feed = backend.services.feed.follow(
+        user.tenant_id, view.run_id, last_event_id, finished=finished
+    )
     async with contextlib.aclosing(feed) as events:
         async for event in events:
             if event is not None:
                 yield ServerSentEvent(event=event.kind, data=event.payload, id=str(event.seq))
                 continue
             try:
-                await _require_access(backend, user, view.instance_id)
+                await backend.usable_instance(user, view.instance_id)
             except AgentWeftError:
                 return
 

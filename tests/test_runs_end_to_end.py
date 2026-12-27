@@ -27,7 +27,6 @@ def test_approved_notice_is_published_once(dsn: Dsn) -> None:
             assert await notices.written() == []
             await stack.decide("bob", waiting["waits"][0]["action_id"])
             done = await stack.wait("alice", run_id)
-            assert done["state"] == "succeeded"
             assert done["output"] == {"outcome": "published", "record_id": "R000001"}
             assert len(await notices.written()) == 1
             again = await stack.start("alice", "notice-publishing", topic, key="request-0001")
@@ -60,7 +59,7 @@ def test_nobody_can_approve_without_the_role_or_with_other_content(dsn: Dsn) -> 
         notices = Notices()
         async with notices.stack(dsn) as stack:
             _, action_id = await publish(notices, stack)
-            with pytest.raises(AssertionError, match="审批列表"):
+            with pytest.raises(AssertionError, match="审批角色"):
                 await stack.decide("alice", action_id)
             async with stack.client("bob") as bob, stack.client("alice") as alice:
                 approval = (await bob.get("/v1/approvals")).json()[0]
@@ -109,7 +108,7 @@ def test_cancelling_a_waiting_run_also_cancels_its_proposal(dsn: Dsn) -> None:
         async with notices.stack(dsn) as stack, stack.client("alice") as alice:
             run_id, action_id = await publish(notices, stack)
             assert (await alice.post(f"/v1/runs/{run_id}/cancel")).status_code == 200
-            assert (await stack.wait("alice", run_id))["state"] == "cancelled"
+            await stack.wait("alice", run_id, "cancelled")
             action = (await alice.get(f"/v1/actions/{action_id}")).json()
             assert action["state"] == "cancelled"
             assert (await alice.post(f"/v1/runs/{run_id}/cancel")).status_code == 409
@@ -136,7 +135,7 @@ def test_cancelling_a_busy_run_stops_it(dsn: Dsn, monkeypatch: pytest.MonkeyPatc
             run_id = await stack.start("alice", "notice-publishing", {"text": "通知"})
             await asyncio.wait_for(entered.wait(), 5)
             await alice.post(f"/v1/runs/{run_id}/cancel")
-            assert (await stack.wait("alice", run_id, timeout_s=15))["state"] == "cancelled"
+            await stack.wait("alice", run_id, "cancelled", timeout_s=15)
 
     asyncio.run(scenario())
 
@@ -145,7 +144,7 @@ def test_temporary_failures_are_retried_and_permanent_ones_are_not(
     dsn: Dsn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """可重试的失败重新排队后成功；不可重试的失败直接结束，并给出错误码。"""
-    monkeypatch.setattr("agentweft.kernel.worker._BACKOFF_S", 0.05)
+    monkeypatch.setattr("agentweft.kernel.recording._BACKOFF_S", 0.05)
 
     async def scenario() -> None:
         """先让模型两次不可用，再让模型明确拒绝。"""
@@ -158,8 +157,7 @@ def test_temporary_failures_are_retried_and_permanent_ones_are_not(
             run_id = await stack.start("alice", "notice-publishing", {"text": "一"})
             await stack.wait("alice", run_id, "waiting")
             run_id = await stack.start("alice", "notice-publishing", {"text": "二"})
-            failed = await stack.wait("alice", run_id)
-            assert failed["state"] == "failed"
+            failed = await stack.wait("alice", run_id, "failed")
             assert failed["error"]["code"] == "upstream_rejected"
             assert len(notices.model.requests) == 4
 
@@ -228,6 +226,6 @@ def test_repeated_business_intent_reuses_the_existing_action(dsn: Dsn) -> None:
             assert len(await notices.written()) == 1
             notices.model.steps.append('{"title": "消防演练", "body": "换了内容"}')
             third = await stack.start("alice", "notice-publishing", {"text": "通知"})
-            assert (await stack.wait("alice", third))["error"]["code"] == "conflict"
+            assert (await stack.wait("alice", third, "failed"))["error"]["code"] == "conflict"
 
     asyncio.run(scenario())

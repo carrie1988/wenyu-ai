@@ -1,10 +1,15 @@
-"""本地 PostgreSQL 16 的启动、停止与迁移。开发环境和测试共用。
+"""本地 PostgreSQL 16 的启动、停止与迁移。开发环境和测试共用，需要安装可选依赖 `testing`。
 
 只监听 Unix 套接字，不占用 TCP 端口，也不会与本机其他数据库冲突。
 """
 
 import asyncio
+import itertools
+import shutil
 import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pixeltable_pgserver
@@ -18,13 +23,17 @@ from agentweft.storage.migrate import migrate
 PG_BIN = Path(pixeltable_pgserver.__file__).parent / "pginstall" / "bin"
 # 本地集群的超级用户，只用于迁移。
 OWNER = "aw_owner"
-# 本地登录账号与所继承的运行角色。
+# 框架角色使用的本地登录账号。
 LOGINS = {
-    "dev_api": "aw_api",
-    "dev_worker": "aw_worker",
-    "dev_executor": "aw_executor",
-    "dev_admin": "aw_admin",
+    "api": "dev_api",
+    "worker": "dev_worker",
+    "executor": "dev_executor",
+    "admin": "dev_admin",
 }
+# 只含表结构、没有数据的数据库，供各测试复制。
+PRISTINE = "pristine"
+# 复制出的数据库编号。
+_numbers = itertools.count(1)
 
 
 class LocalPostgres:
@@ -59,8 +68,19 @@ class LocalPostgres:
         """
         return f"host={self.root} user={user} dbname={name} connect_timeout=3"
 
+    def fresh(self) -> Callable[[str], str]:
+        """创建一个没有数据的数据库，使测试之间互不影响。只能用于 `temporary` 提供的数据库。
+
+        Returns:
+            由框架角色得出连接串的函数；`owner` 是执行迁移的所有者。
+        """
+        name = f"fresh_{next(_numbers)}"
+        self.clone(name, PRISTINE)
+        accounts = {**LOGINS, "owner": OWNER}
+        return lambda role: self.dsn(accounts[role], name)
+
     def clone(self, name: str, source: str = "postgres") -> None:
-        """复制一个数据库，用来给每个测试提供全新的数据。
+        """复制一个数据库。
 
         Args:
             name: 新数据库名。
@@ -112,16 +132,20 @@ class LocalPostgres:
         """
         applied = migrate(self.dsn())
         asyncio.run(prepare_checkpoints(self.dsn()))
+        self.create_accounts()
+        return applied
+
+    def create_accounts(self) -> None:
+        """创建继承各框架角色的本地登录账号，已存在时跳过。必须在迁移之后执行。"""
         with psycopg.connect(self.dsn(), autocommit=True) as conn:
-            for login, role in LOGINS.items():
+            for role, login in LOGINS.items():
                 found = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (login,))
                 if found.fetchone() is None:
                     conn.execute(
                         sql.SQL("CREATE ROLE {} LOGIN IN ROLE {}").format(
-                            sql.Identifier(login), sql.Identifier(role)
+                            sql.Identifier(login), sql.Identifier(f"aw_{role}")
                         )
                     )
-        return applied
 
     def _run(self, program: str, *args: str, check: bool = True) -> int:
         """执行一个 PostgreSQL 程序。
@@ -161,3 +185,24 @@ class LocalPostgres:
             退出码。
         """
         return self._run("pg_ctl", command, "-D", str(self.data), *args, check=check)
+
+
+@contextmanager
+def temporary() -> Iterator[LocalPostgres]:
+    """启动临时数据库并执行全部迁移，退出时删除。
+
+    关闭了落盘以加快测试，因此不能用来验证断电恢复，也不能用来测量写入性能。
+
+    Yields:
+        已完成迁移的数据库。
+    """
+    # 使用 /tmp 下的短路径，避免超出 Unix 套接字的长度限制。
+    server = LocalPostgres(Path(tempfile.mkdtemp(prefix="aw-test-", dir="/tmp")))
+    try:
+        server.start("fsync=off", "max_connections=200")
+        server.migrate()
+        server.clone(PRISTINE)
+        yield server
+    finally:
+        server.stop()
+        shutil.rmtree(server.root)

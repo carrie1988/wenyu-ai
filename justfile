@@ -47,14 +47,26 @@ fix:
 test *args:
     uv run --locked pytest -n auto {{args}}
 
-# 合并前的全部检查
+# 每次提交前的检查：代码要求、重复代码、全部测试与覆盖率
 check:
     uv run --locked ruff check .
     uv run --locked ruff format --check .
     uv run --locked mypy
     uv run --locked lint-imports
     uv run --locked python -m tools.quality_gate
-    uv run --locked pytest -n auto
+    uv run --locked pylint packages/agentweft/src/agentweft packages/evaluation/src/agentweft_eval
+    uv run --locked pytest -n auto --cov --cov-report=term
+
+# 合入主分支前的全部检查，规则见 docs/09-合入门禁.md
+gate base="main": check mutation race (performance base)
+
+# 并发测试加到 1000 轮
+race:
+    RACE_ROUNDS=1000 uv run --locked pytest -n auto tests/test_runs.py
+
+# 与指定版本交替测量，确认没有变慢
+performance base="main":
+    uv run --locked python -m tools.performance_gate {{base}}
 
 # 故意改坏数据库函数，确认测试能发现
 mutation:

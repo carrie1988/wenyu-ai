@@ -5,22 +5,22 @@
 平台对象是 `agentweft.kernel.services.Platform` 的实例，例如 `examples.platform:platform`。
 数据库连接串来自环境变量 `AGENTWEFT_DSN`，各进程使用自己角色的账号。
 观测数据的地址使用 OpenTelemetry 标准环境变量，例如 `OTEL_EXPORTER_OTLP_ENDPOINT`。
+`AGENTWEFT_LOG_LEVEL` 设置日志级别，本地开发时设为 DEBUG 可以看到意外错误的完整说明。
 """
 
 import argparse
 import asyncio
 import importlib
 import json
-import logging
 import os
 import signal
 import socket
 import sys
 from collections.abc import Callable, Coroutine
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-import psycopg
 import uvicorn
 
 from agentweft.adapters.checkpoint import CHECKPOINT_SCHEMA, prepare_checkpoints
@@ -29,18 +29,17 @@ from agentweft.kernel.errors import ConfigurationError
 from agentweft.kernel.executor import Executor
 from agentweft.kernel.publication import load_instances, publish
 from agentweft.kernel.services import Platform, assemble
-from agentweft.kernel.upkeep import upkeep
+from agentweft.kernel.upkeep import background, repeat, upkeep
 from agentweft.kernel.worker import Worker
 from agentweft.server.app import create_app
 from agentweft.storage.control import ControlStore, read_health
 from agentweft.storage.database import Database
 from agentweft.storage.migrate import migrate
 
-# 本模块的日志。
-_log = logging.getLogger("agentweft.main")
-
 # 健康快照的采集周期，单位秒。
 _HEALTH_S = 15.0
+# 删除一批数据的时限，单位秒。首次清理大量历史时明显慢于普通访问。
+_PRUNE_S = 60.0
 
 
 def load_platform(reference: str) -> Platform:
@@ -53,12 +52,15 @@ def load_platform(reference: str) -> Platform:
         平台对象。
 
     Raises:
-        ConfigurationError: 引用格式不对，或对象类型不符。
+        ConfigurationError: 无法导入，或对象类型不符。
     """
     module, _, name = reference.partition(":")
-    platform = getattr(importlib.import_module(module), name or "platform")
+    try:
+        platform = getattr(importlib.import_module(module), name or "platform")
+    except (ImportError, AttributeError) as error:
+        raise ConfigurationError([f"无法导入平台对象 {reference}: {error}"]) from error
     if not isinstance(platform, Platform):
-        raise ConfigurationError([f"{reference} 不是 Platform 对象"])
+        raise ConfigurationError([f"{reference} 是 {type(platform).__name__}，不是 Platform 对象"])
     return platform
 
 
@@ -87,7 +89,7 @@ def observe(options: argparse.Namespace) -> Callable[[], None]:
         进程退出前调用的函数。
     """
     platform = load_platform(options.platform)
-    configure_logging(platform.secrets)
+    configure_logging(platform.secrets, os.environ.get("AGENTWEFT_LOG_LEVEL", "INFO"))
     return configure_export(f"agentweft-{options.command}", platform.catalog.version)
 
 
@@ -157,35 +159,27 @@ async def run_executor(options: argparse.Namespace) -> None:
     services = assemble(platform, database)
     executor = Executor(services, _process_name(), platform.environment, slots=options.slots)
     await database.open()
-    watching = asyncio.create_task(watch_health(database, HealthGauges()))
+    watching = repeat("采集健康指标", partial(update_health, database, HealthGauges()), _HEALTH_S)
     try:
-        async with upkeep(services):
+        async with upkeep(services), background(watching):
             _on_terminate(executor.stop)
             await executor.run()
     finally:
-        watching.cancel()
         await database.close()
 
 
-async def watch_health(
-    database: Database, gauges: HealthGauges, interval_s: float = _HEALTH_S
-) -> None:
-    """周期更新健康指标，直到被取消。
-
-    数据库不可用时清空指标：继续上报旧值会让监控误以为一切正常。
+async def update_health(database: Database, gauges: HealthGauges) -> None:
+    """更新健康指标。读取失败时清空，继续上报旧值会让监控误以为一切正常。
 
     Args:
         database: 已打开的数据库。
         gauges: 要更新的指标。
-        interval_s: 采集周期，单位秒。
     """
-    while True:
-        try:
-            gauges.latest = await read_health(database)
-        except psycopg.Error:
-            _log.warning("读取运行健康快照失败，稍后重试")
-            gauges.latest = {}
-        await asyncio.sleep(interval_s)
+    try:
+        gauges.latest = await read_health(database)
+    except Exception:
+        gauges.latest = {}
+        raise
 
 
 async def run_migrate(options: argparse.Namespace) -> None:
@@ -247,6 +241,26 @@ async def run_switch(options: argparse.Namespace) -> None:
     finally:
         await database.close()
     print(f"已{'停用' if disabled else '恢复'} {options.tenant} 的 {options.kind} {options.name}")
+
+
+async def run_prune(options: argparse.Namespace) -> None:
+    """删除超过保留期限的数据，使用控制面账号。适合由定时任务每天执行。
+
+    Args:
+        options: 命令行选项。
+
+    Raises:
+        ConfigurationError: 保留天数小于 1，会删除刚刚结束的任务。
+    """
+    if options.days < 1:
+        raise ConfigurationError(["--days 必须大于 0"])
+    database = Database(dsn(), max_connections=1, response_s=_PRUNE_S)
+    await database.open()
+    try:
+        pruned = await ControlStore(database).prune(options.kind, options.days)
+    finally:
+        await database.close()
+    print(f"已删除 {pruned} 个任务或会话的 {options.kind} 数据，保留最近 {options.days} 天")
 
 
 async def run_health(options: argparse.Namespace) -> None:
@@ -321,6 +335,9 @@ def _parser() -> argparse.ArgumentParser:
         switch.add_argument("tenant", help="租户编号")
         switch.add_argument("kind", choices=("tool", "operation", "skill", "model"), help="类型")
         switch.add_argument("name", help="能力名称，写动作填写带版本的名称")
+    prune = commands.add_parser("prune", help="删除超过保留期限的数据")
+    prune.add_argument("kind", choices=("runs", "checkpoints", "sessions"), help="数据种类")
+    prune.add_argument("--days", type=int, required=True, help="保留最近多少天")
     commands.choices["disable"].add_argument("--by", required=True, help="操作人")
     commands.choices["disable"].add_argument("--reason", required=True, help="原因")
     return parser
@@ -333,6 +350,8 @@ def main() -> int:
         退出码。
     """
     options = _parser().parse_args()
+    # 以 `agentweft` 命令启动时，当前目录不在导入路径中。
+    sys.path.insert(0, str(Path.cwd()))
     handlers: dict[str, Callable[[argparse.Namespace], Coroutine[Any, Any, None]]] = {
         "worker": run_worker,
         "executor": run_executor,
@@ -341,6 +360,7 @@ def main() -> int:
         "publish": run_publish,
         "disable": run_switch,
         "enable": run_switch,
+        "prune": run_prune,
         "health": run_health,
     }
     try:

@@ -4,7 +4,8 @@
 这里在写入检查点的同一事务内先锁定任务行并核对代次，核对失败时整笔写入回滚。
 """
 
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -12,14 +13,35 @@ import psycopg
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import sql
-from psycopg.rows import dict_row
+from psycopg import AsyncCursor, sql
+from psycopg.rows import DictRow, dict_row
 
-from agentweft.storage.database import Connection, Pool
-from agentweft.storage.errors import translate
+from agentweft.storage.database import Connection, Database
 
 # 检查点所在的模式，与业务表分开授权。
 CHECKPOINT_SCHEMA = "agentweft_checkpoint"
+# 授权与清理函数。检查点的 `thread_id` 就是任务编号；任务结束已久或已被删除时，检查点不再需要。
+_ACCESS = """
+GRANT USAGE ON SCHEMA agentweft_checkpoint TO aw_worker;
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA agentweft_checkpoint TO aw_worker;
+CREATE OR REPLACE FUNCTION agentweft.prune_checkpoints(p_keep interval, p_limit integer)
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = agentweft_checkpoint, pg_temp AS $$
+DECLARE v_threads text[];
+BEGIN
+    SELECT coalesce(array_agg(thread_id), '{}') INTO v_threads FROM (
+        SELECT DISTINCT c.thread_id FROM checkpoints c WHERE NOT EXISTS (
+            SELECT 1 FROM agentweft.runs r WHERE r.run_id::text = c.thread_id
+               AND (r.finished_at IS NULL OR r.finished_at >= clock_timestamp() - p_keep))
+         LIMIT p_limit) old;
+    DELETE FROM checkpoint_writes WHERE thread_id = ANY (v_threads);
+    DELETE FROM checkpoint_blobs WHERE thread_id = ANY (v_threads);
+    DELETE FROM checkpoints WHERE thread_id = ANY (v_threads);
+    RETURN cardinality(v_threads);
+END $$;
+REVOKE ALL ON FUNCTION agentweft.prune_checkpoints FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION agentweft.prune_checkpoints TO aw_admin;
+"""
 
 
 async def prepare_checkpoints(dsn: str) -> None:
@@ -38,57 +60,61 @@ async def prepare_checkpoints(dsn: str) -> None:
         await conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
         await conn.execute(sql.SQL("SET search_path = {}").format(schema))
         await AsyncPostgresSaver(conn).setup()
-        await conn.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO aw_worker").format(schema))
-        await conn.execute(
-            sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA {} TO aw_worker").format(
-                schema
-            )
-        )
+        await conn.execute(_ACCESS)
 
 
 class FencedCheckpointSaver(AsyncPostgresSaver):
     """只允许当前租约持有者写入的检查点。每次领取任务后新建，不跨任务复用。
 
-    读取沿用上游实现。删除、复制和清理类方法会绕过围栏，因此全部禁用，
-    数据保留由独立的运维任务负责。
+    读取沿用上游实现，只加上时限。删除、复制和清理类方法会绕过围栏，因此全部禁用，
+    数据保留由 `prune` 命令负责。
 
     Attributes:
-        pool: 数据库连接池，连接必须使用自动提交与字典行。
+        database: 检查点所在的数据库。
         tenant_id: 任务所属租户。
         run_id: 任务编号，同时作为 LangGraph 的 thread_id。
         epoch: 领取任务时得到的租约代次。
     """
 
-    def __init__(self, pool: Pool, tenant_id: str, run_id: UUID, epoch: int) -> None:
+    def __init__(
+        self,
+        database: Database,
+        tenant_id: str,
+        run_id: UUID,
+        epoch: int,
+        progressed: Callable[[], None] | None = None,
+    ) -> None:
         """绑定一次租约。
 
         Args:
-            pool: 数据库连接池。
+            database: 检查点所在的数据库。
             tenant_id: 任务所属租户。
             run_id: 任务编号。
             epoch: 租约代次。
+            progressed: 每次写入新检查点之后调用，表示任务有了新进展。
         """
-        super().__init__(pool)
-        self.pool = pool
+        super().__init__(database.pool)
+        self.database = database
         self.tenant_id = tenant_id
         self.run_id = run_id
         self.epoch = epoch
+        self._progressed = progressed
 
-    async def _hold_lease(self, conn: Connection) -> None:
-        """在当前事务内锁定任务行并核对代次，锁保持到事务结束。
+    @asynccontextmanager
+    async def _cursor(self, *, pipeline: bool = False) -> AsyncGenerator[AsyncCursor[DictRow]]:
+        """取得读取用的游标。上游直接使用连接池，数据库没有应答时会一直等待。
 
         Args:
-            conn: 已开启事务的连接。
+            pipeline: 未使用。只有写入需要，写入不经过这里。
 
-        Raises:
-            LeaseLostError: 租约已失效。
+        Yields:
+            游标。
         """
-        try:
-            await conn.execute(
-                "SELECT agentweft.hold_lease(%s, %s, %s)", (self.tenant_id, self.run_id, self.epoch)
-            )
-        except psycopg.Error as error:
-            raise translate(error) from error
+        async with (
+            self.database.session() as conn,
+            conn.cursor(binary=True, row_factory=dict_row) as cursor,
+        ):
+            yield cursor
 
     async def aput(
         self,
@@ -111,11 +137,17 @@ class FencedCheckpointSaver(AsyncPostgresSaver):
         Raises:
             LeaseLostError: 租约已失效，检查点未写入。
         """
-        async with self.pool.connection() as conn, conn.transaction():
-            await self._hold_lease(conn)
-            return await AsyncPostgresSaver(conn, serde=self.serde).aput(
+        async with self.database.session() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT agentweft.mark_progress(%s, %s, %s)",
+                (self.tenant_id, self.run_id, self.epoch),
+            )
+            saved = await AsyncPostgresSaver(conn, serde=self.serde).aput(
                 config, checkpoint, metadata, new_versions
             )
+        if self._progressed:
+            self._progressed()
+        return saved
 
     async def aput_writes(
         self,
@@ -135,8 +167,10 @@ class FencedCheckpointSaver(AsyncPostgresSaver):
         Raises:
             LeaseLostError: 租约已失效，内容未写入。
         """
-        async with self.pool.connection() as conn, conn.transaction():
-            await self._hold_lease(conn)
+        async with self.database.session() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT agentweft.hold_lease(%s, %s, %s)", (self.tenant_id, self.run_id, self.epoch)
+            )
             await AsyncPostgresSaver(conn, serde=self.serde).aput_writes(
                 config, writes, task_id, task_path
             )

@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Awaitable, Iterator
 from typing import cast
 
-import psycopg
 from pydantic import BaseModel
 
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase
@@ -37,19 +36,23 @@ async def execute(scope: RunScope, data: BaseModel) -> BaseModel:
         raise
     except TimeoutError as error:
         raise timed_out(scope.caller.meter, f"应用 {application.name}") from error
-    except psycopg.OperationalError as error:
-        log_failure("访问数据库", error)
-        raise AgentWeftError(
-            ErrorCode.UPSTREAM_UNAVAILABLE,
-            "数据库暂时不可用",
-            phase=Phase.UPSTREAM,
-            retryable=True,
-        ) from error
+    except asyncio.CancelledError as error:
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise
+        # 没有人要求中止，是业务代码等待了一个已被它取消的子任务。
+        message = "应用等待了已取消的子任务，没有处理 CancelledError"
+        raise AgentWeftError(ErrorCode.INTERNAL, message, phase=Phase.RESULT) from error
     except Exception as error:
         log_failure(f"应用 {application.name}", error)
-        raise AgentWeftError(ErrorCode.INTERNAL, "应用执行失败", phase=Phase.RESULT) from error
+        message = f"应用执行失败: {type(error).__name__}，详情见日志"
+        raise AgentWeftError(ErrorCode.INTERNAL, message, phase=Phase.RESULT) from error
     if not isinstance(result, application.output):
-        raise AgentWeftError(ErrorCode.INTERNAL, "应用返回的类型与声明不一致", phase=Phase.RESULT)
+        message = (
+            f"应用 {application.name} 返回了 {type(result).__name__}，"
+            f"声明的输出是 {application.output.__name__}"
+        )
+        raise AgentWeftError(ErrorCode.INTERNAL, message, phase=Phase.RESULT)
     # 上面已按声明的输出模型核对过类型。
     return cast(BaseModel, result)
 

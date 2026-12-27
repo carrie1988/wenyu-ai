@@ -2,12 +2,21 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.types.json import Jsonb
 
 from agentweft.contracts import ConnectorCapability
 from agentweft.storage.database import Database
+
+# 可以清理的数据，以及一次删除一批的函数。
+_PRUNE: Mapping[str, LiteralString] = {
+    "runs": "SELECT agentweft.prune_runs(make_interval(days => %s), %s) AS pruned",
+    "checkpoints": "SELECT agentweft.prune_checkpoints(make_interval(days => %s), %s) AS pruned",
+    "sessions": "SELECT agentweft.prune_sessions(make_interval(days => %s), %s) AS pruned",
+}
+# 每批删除的数量，使单次事务保持简短。
+_PRUNE_BATCH = 500
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -133,6 +142,23 @@ class ControlStore:
                 "DELETE FROM agentweft.switches WHERE tenant_id = %s AND kind = %s AND name = %s",
                 *(tenant_id, kind, name),
             )
+
+    async def prune(self, kind: str, keep_days: int) -> int:
+        """删除超过保留期限的数据，不能恢复。
+
+        Args:
+            kind: `runs`、`checkpoints` 或 `sessions`。
+            keep_days: 保留天数。任务与检查点从任务结束时计算，会话从最后使用时计算。
+
+        Returns:
+            删除的任务或会话数量。
+        """
+        total, batch = 0, _PRUNE_BATCH
+        while batch == _PRUNE_BATCH:
+            rows = await self.database.call(_PRUNE[kind], keep_days, _PRUNE_BATCH)
+            batch = int(rows[0]["pruned"])
+            total += batch
+        return total
 
     async def instances(self) -> list[dict[str, Any]]:
         """读取全部应用实例。

@@ -4,23 +4,30 @@
 """
 
 import asyncio
-import copy
-import dataclasses
-import os
-import sys
-import time
-from collections.abc import Callable
 from typing import Any
 
 import pytest
 
-from agentweft.contracts import Recovery
+from agentweft.contracts import CallContext, Recovery, Rejected
 from agentweft.kernel.delivery import Patience
-from agentweft.testing import Stack
+from agentweft.storage.actions import Settlement
+from agentweft.storage.runs import Lease
+from agentweft.testing import Users
 from tests.notices import Notices, publish
+from tests.small import (
+    Downstream,
+    Dsn,
+    Text,
+    action_until,
+    application,
+    operate,
+    proposing,
+    running,
+    write_action,
+)
 
-# 由角色得出连接串的函数。
-type Dsn = Callable[[str], str]
+# 不需要审批的写动作。
+WRITE = write_action("write.v1")
 
 
 @pytest.fixture(autouse=True)
@@ -32,27 +39,6 @@ def quick_reconcile(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr("agentweft.kernel.delivery._MIN_RECONCILE_S", 0.2)
     monkeypatch.setattr("agentweft.kernel.delivery._DEFER_S", 0.3)
-
-
-async def action_until(stack: Stack, action_id: str, *states: str) -> dict[str, Any]:
-    """等待写动作到达指定状态。
-
-    Args:
-        stack: 框架进程。
-        action_id: 动作编号。
-        states: 期望的状态。
-
-    Returns:
-        动作内容。
-    """
-    limit = time.monotonic() + 15
-    async with stack.client("alice") as client:
-        while True:
-            action: dict[str, Any] = (await client.get(f"/v1/actions/{action_id}")).json()
-            if action["state"] in states:
-                return action
-            assert time.monotonic() < limit, action
-            await asyncio.sleep(0.05)
 
 
 @pytest.mark.parametrize("recovery", [Recovery.IDEMPOTENT_KEY, Recovery.LOOKUP])
@@ -206,19 +192,6 @@ def test_unavailable_permission_system_postpones_the_submission(dsn: Dsn) -> Non
     asyncio.run(scenario())
 
 
-async def _command(dsn: str, *arguments: str) -> None:
-    """像运维人员一样执行一条框架命令。
-
-    Args:
-        dsn: 连接串。
-        arguments: 命令与参数。
-    """
-    process = await asyncio.create_subprocess_exec(
-        *(sys.executable, "-m", "agentweft", *arguments), env={**os.environ, "AGENTWEFT_DSN": dsn}
-    )
-    assert await process.wait() == 0
-
-
 def test_disabled_operation_stops_submissions_until_enabled(dsn: Dsn) -> None:
     """用命令停用写动作后，已批准的动作不会提交；恢复后自动继续。"""
 
@@ -228,11 +201,11 @@ def test_disabled_operation_stops_submissions_until_enabled(dsn: Dsn) -> None:
         target = ("local", "operation", "notice.publish.v1")
         async with notices.stack(dsn) as stack:
             run_id, action_id = await publish(notices, stack)
-            await _command(dsn("admin"), "disable", *target, "--by", "ops", "--reason", "演练")
+            await operate(dsn("admin"), "disable", *target, "--by", "ops", "--reason", "演练")
             await stack.decide("bob", action_id)
             await asyncio.sleep(1.5)
             assert await notices.written() == []
-            await _command(dsn("admin"), "enable", *target)
+            await operate(dsn("admin"), "enable", *target)
             assert (await stack.wait("alice", run_id))["output"]["outcome"] == "published"
 
     asyncio.run(scenario())
@@ -254,34 +227,107 @@ def test_endless_uncertainty_is_handed_to_a_person(dsn: Dsn) -> None:
     asyncio.run(scenario())
 
 
-def test_result_arriving_after_the_lease_expired_is_kept_as_evidence(dsn: Dsn) -> None:
-    """执行器在提交途中失去执行权，由另一个执行器对账，下游仍只写入一次。"""
+def test_result_arriving_after_the_lease_expired_is_kept_as_evidence(
+    dsn: Dsn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """执行器提交后迟迟没有写回，被视为失联并由对账确认；迟到的结果只作为证据保留。"""
+    monkeypatch.setattr("agentweft.kernel.executor._LEASE_MARGIN_S", 0.2)
+    monkeypatch.setattr("agentweft.kernel.executor._SWEEP_S", 0.1)
 
     async def scenario() -> None:
-        """让提交耗时超过租约。"""
-        notices = Notices()
-        key = ("notice.publish.v1", "simulator")
-        bound = notices.platform.catalog.connectors[key]
-        original, original_capability = bound.connector.submit, bound.connector.capability
+        """让第一次写回等到对账完成之后。"""
+        downstream, confirmed = Downstream(timeout_s=0.5), asyncio.Event()
+        writer = application("writer", proposing(WRITE), actions=(WRITE,))
+        async with running(dsn, writer, connectors=[(WRITE, downstream)]) as stack:
+            actions = stack.executor.services.actions
+            settle = actions.settle
+            held: list[Lease] = []
 
-        async def slow(*arguments: Any) -> Any:
-            """写入之后才变慢，此时租约已经过期。"""
-            receipt = await original(*arguments)
-            await asyncio.sleep(1.0)
-            return receipt
+            async def late(lease: Lease, executor: str, settlement: Settlement) -> bool:
+                """推迟第一次写回，其余照常。"""
+                if not held:
+                    held.append(lease)
+                    await confirmed.wait()
+                return await settle(lease, executor, settlement)
 
-        slow_connector: Any = copy.copy(bound.connector)
-        slow_connector.capability = dataclasses.replace(original_capability, timeout_s=0.2)
-        slow_connector.submit = slow
-        notices.platform.catalog.connectors[key] = dataclasses.replace(
-            bound, connector=slow_connector
-        )
-        async with notices.stack(dsn) as stack:
-            _, action_id = await publish(notices, stack)
-            await stack.decide("bob", action_id)
-            await action_until(stack, action_id, "unknown")
-            slow_connector.submit = original
+            monkeypatch.setattr(actions, "settle", late)
+            run_id = await stack.start("alice", "writer", {"text": f"{WRITE.name} k"})
+            action_id = (await stack.wait("alice", run_id))["output"]["text"]
             await action_until(stack, action_id, "succeeded")
-            assert len(await notices.written()) == 1
+            confirmed.set()
+            await asyncio.sleep(0.3)
+            action = await action_until(stack, action_id, "succeeded")
+            kinds = [entry["kind"] for entry in action["history"]]
+            assert kinds == [
+                *("proposed", "dispatch", "unknown", "reconcile", "succeeded", "late_result")
+            ]
+            assert len(downstream.submitted) == 1
+
+    asyncio.run(scenario())
+
+
+def test_submission_never_starts_without_enough_lease_left(
+    dsn: Dsn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """提交前的权限查询耗尽执行权时放弃本次提交，否则接手的执行器会同时提交。"""
+    monkeypatch.setattr("agentweft.kernel.executor._LEASE_MARGIN_S", 0.3)
+
+    async def scenario() -> None:
+        """只让执行器的第一次权限查询变慢。"""
+        users = Users({"alice": {"demo"}})
+        downstream = Downstream(timeout_s=1.0)
+        writer = application("writer", proposing(WRITE), actions=(WRITE,))
+        async with running(dsn, writer, connectors=[(WRITE, downstream)], users=users) as stack:
+            access = stack.executor.services.access
+            require = access.require
+            waited: list[bool] = []
+
+            async def slow(*arguments: Any, **options: Any) -> None:
+                """第一次查询用掉大部分租约。"""
+                if not waited:
+                    waited.append(True)
+                    await asyncio.sleep(0.6)
+                await require(*arguments, **options)
+
+            monkeypatch.setattr(access, "require", slow)
+            run_id = await stack.start("alice", "writer", {"text": f"{WRITE.name} k"})
+            action_id = (await stack.wait("alice", run_id))["output"]["text"]
+            action = await action_until(stack, action_id, "succeeded")
+            assert "deferred" in {entry["detail"].get("outcome") for entry in action["history"]}
+            assert len(downstream.submitted) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("answer", "state", "message"),
+    [
+        (Text(text="a\x00b"), "unknown", "$.text"),
+        (Rejected("a\x00b"), "failed", "a\ufffdb"),
+    ],
+)
+def test_answer_that_cannot_be_stored_still_leaves_a_reason(
+    dsn: Dsn, answer: Any, state: str, message: str
+) -> None:
+    """回执或拒绝说明含有数据库不能保存的字符时，结论与原因照常写回，不会一直没有说法。"""
+
+    class Broken(Downstream):
+        """给出含有空字符的回执或拒绝。"""
+
+        async def submit(self, ctx: CallContext, idempotency_key: str, data: Text) -> Text:
+            """返回预先给定的回答。"""
+            if isinstance(answer, Exception):
+                raise answer
+            return Text.model_validate(answer)
+
+    async def scenario() -> None:
+        """提交一次并读取动作。"""
+        action = write_action("write.v1")
+        app = application("writer", proposing(action), actions=(action,))
+        async with running(dsn, app, connectors=[(action, Broken())]) as stack:
+            run_id = await stack.start("alice", "writer", {"text": "write.v1 k"})
+            action_id = (await stack.wait("alice", run_id))["output"]["text"]
+            found = await action_until(stack, action_id, state)
+            assert message in found["error"]["message"]
 
     asyncio.run(scenario())

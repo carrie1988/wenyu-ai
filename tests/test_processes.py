@@ -13,9 +13,8 @@ import httpx2
 import psycopg
 import pytest
 
-from tests.conftest import PRISTINE
+from agentweft.testing.postgres import PRISTINE, LocalPostgres
 from tools.devstack import Layout, Service
-from tools.localpg import LocalPostgres
 
 
 class Processes:
@@ -125,20 +124,20 @@ def until(condition: Callable[[], Any], limit_s: float = 20) -> Any:
 
 
 @pytest.fixture
-def processes(database: LocalPostgres) -> Iterator[Processes]:
+def processes(postgres: LocalPostgres) -> Iterator[Processes]:
     """启动一套真实进程，结束时全部停止。
 
     Args:
-        database: 会话级临时数据库。
+        postgres: 会话级临时数据库。
 
     Yields:
         已就绪的进程。
     """
     name = f"processes_{uuid.uuid4().hex[:8]}"
-    database.clone(name, PRISTINE)
+    postgres.clone(name, PRISTINE)
     runtime = Path(tempfile.mkdtemp(prefix="aw-run-", dir="/tmp"))
     layout = Layout(
-        database=database, name=name, runtime=runtime, api_port="0", sim_port="0", lease_s=2
+        database=postgres, name=name, runtime=runtime, api_port="0", sim_port="0", lease_s=2
     )
     layout.publish()
     running = Processes(layout)

@@ -8,6 +8,9 @@ from pydantic import BaseModel
 
 from agentweft.contracts import AgentWeftError, CallContext, ErrorCode, Phase
 
+# 复用的空闲连接恰好被对端关闭时出现的错误。
+_DROPPED = (httpx2.RemoteProtocolError, httpx2.ReadError, httpx2.WriteError)
+
 type HeaderSource = Callable[[CallContext], Awaitable[Mapping[str, str]]]
 
 
@@ -108,6 +111,8 @@ async def no_headers(ctx: CallContext) -> Mapping[str, str]:
 class HttpTool[In: BaseModel, Out: BaseModel]:
     """把一个 JSON 接口作为只读工具的实现。请求体或查询参数就是工具输入。
 
+    连接中途断开时换一条连接重试一次：下游关闭空闲连接的瞬间复用它，每天都会遇到。
+
     Attributes:
         client: HTTP 客户端。
         url: 接口地址。
@@ -151,5 +156,10 @@ class HttpTool[In: BaseModel, Out: BaseModel]:
         request = self.client.build_request(
             self.method, self.url, headers=dict(await self.headers(ctx)), **payload
         )
-        result: Out = await send(self.client, request, ctx)
+        try:
+            result: Out = await send(self.client, request, ctx)
+        except AgentWeftError as error:
+            if not isinstance(error.__cause__, _DROPPED):
+                raise
+            result = await send(self.client, request, ctx)
         return result

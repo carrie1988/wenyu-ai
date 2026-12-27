@@ -14,6 +14,10 @@ SHELL = ("/bin/bash", "-o", "pipefail", "-c")
 _OUTPUT_LIMIT = 2 * 1024 * 1024
 # 进程结束后等待剩余输出的时间，单位秒。脱离进程组的后代可能一直占住输出，因此不能无限等待。
 _DRAIN_S = 2.0
+# 反复结束进程组的最长时间，单位秒。
+_KILL_S = 2.0
+# 两次结束进程组之间的间隔，单位秒。
+_KILL_INTERVAL_S = 0.01
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +81,7 @@ async def run_process(
         timed_out = True
     finally:
         # 进程正常退出后也要清理它启动的后台进程。
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(transport.get_pid(), signal.SIGKILL)
+        await _kill_group(transport.get_pid())
         await capture.exited.wait()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(capture.drained.wait(), _DRAIN_S)
@@ -88,6 +91,21 @@ async def run_process(
         exit_code=None if timed_out else transport.get_returncode(),
         truncated=len(capture.output) > output_limit,
     )
+
+
+async def _kill_group(group: int) -> None:
+    """结束整个进程组，直到其中没有进程。正在创建的子进程可能躲过一次信号，因此需要重复。
+
+    Args:
+        group: 进程组编号。
+    """
+    with contextlib.suppress(ProcessLookupError, TimeoutError):
+        async with asyncio.timeout(_KILL_S):
+            while True:
+                # 只剩已退出而未回收的进程时，macOS 报告没有权限，稍后会变为不存在。
+                with contextlib.suppress(PermissionError):
+                    os.killpg(group, signal.SIGKILL)
+                await asyncio.sleep(_KILL_INTERVAL_S)
 
 
 class _Capture(asyncio.SubprocessProtocol):

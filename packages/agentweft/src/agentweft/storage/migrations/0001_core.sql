@@ -92,6 +92,8 @@ CREATE TABLE agentweft.runs (
     available_at        timestamptz NOT NULL DEFAULT clock_timestamp(),
     cancel_requested_at timestamptz,
     last_seq            bigint NOT NULL DEFAULT 0,
+    -- 最近写入的一批事件，用来识别应答丢失后的重发。
+    last_batch          uuid,
     -- 因租约过期被接管的次数；超过上限判定任务会使进程崩溃，直接失败。
     takeovers           integer NOT NULL DEFAULT 0,
     -- 内核跨次执行携带的数据：预算用量、失败重试次数、固定的 Skill 版本。
@@ -113,6 +115,8 @@ CREATE INDEX runs_queue ON agentweft.runs (tenant_id, instance_id, available_at)
     WHERE state = 'queued';
 -- 不包含 lease_until，续租更新才能避免维护索引。
 CREATE INDEX runs_running ON agentweft.runs (tenant_id, instance_id) WHERE state = 'running';
+-- 供数据清理按结束时间查找。
+CREATE INDEX runs_finished ON agentweft.runs (finished_at) WHERE finished_at IS NOT NULL;
 
 -- 对外事件，任务内序号连续。
 CREATE TABLE agentweft.run_events (

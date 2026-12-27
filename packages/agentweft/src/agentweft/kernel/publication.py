@@ -56,7 +56,7 @@ def load_instances(catalog: Catalog, path: Path) -> list[InstanceEntry]:
     """
     try:
         entries = InstanceFile.model_validate(tomllib.loads(path.read_text("utf-8"))).instances
-    except (ValidationError, tomllib.TOMLDecodeError) as error:
+    except (OSError, ValidationError, tomllib.TOMLDecodeError) as error:
         raise ConfigurationError([f"{path}: {error}"]) from error
     problems: list[str] = []
     seen: set[tuple[str, str]] = set()

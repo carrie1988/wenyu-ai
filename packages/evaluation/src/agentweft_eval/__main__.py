@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import importlib
 import sys
+import traceback
 from pathlib import Path
 
 import langsmith
@@ -118,6 +119,13 @@ def main() -> None:
         code = execute(_parser().parse_args())
     except EvaluationError as error:
         print(f"{error.code}: {error}", file=sys.stderr)
+        code = 3
+    except SystemExit as stop:
+        # 参数写错时 argparse 退出码为 2，会被误认为“待验证”。
+        code = 3 if stop.code else 0
+    except Exception:
+        # 未处理的异常退出码为 1，会被误认为“不通过”。
+        traceback.print_exc()
         code = 3
     raise SystemExit(code)
 

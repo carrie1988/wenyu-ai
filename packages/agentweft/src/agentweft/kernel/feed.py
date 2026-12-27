@@ -34,7 +34,13 @@ class Feed:
         self.poll_s = poll_s
 
     async def follow(
-        self, tenant_id: str, run_id: UUID, after: int = 0, timeout_s: float = float("inf")
+        self,
+        tenant_id: str,
+        run_id: UUID,
+        after: int = 0,
+        timeout_s: float = float("inf"),
+        *,
+        finished: bool = False,
     ) -> AsyncGenerator[RunEvent | None]:
         """从指定序号之后开始读取，直到任务结束或超时。
 
@@ -43,6 +49,7 @@ class Feed:
             run_id: 任务编号。
             after: 已收到的最后一个序号。
             timeout_s: 最长跟随时间，单位秒。
+            finished: 调用前任务是否已经结束。此时不会再有新事件，读完即返回。
 
         Yields:
             序号连续的事件；一段时间没有新事件时产生 None，供调用方发送心跳。
@@ -58,6 +65,8 @@ class Feed:
                         return
                 if events:
                     continue
+                if finished:
+                    return
                 remaining_s = ends_at - time.monotonic()
                 if remaining_s <= 0:
                     return

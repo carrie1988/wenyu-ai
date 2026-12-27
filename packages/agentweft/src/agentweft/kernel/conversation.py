@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase
+from agentweft.kernel.errors import MisuseError
 from agentweft.kernel.tools import Caller
 from agentweft.storage.sessions import SessionStore
 
@@ -53,10 +54,10 @@ class Conversation:
 
         Raises:
             AgentWeftError: 读取之后已被其他请求修改。
-            RuntimeError: 保存前没有读取。
+            MisuseError: 保存前没有读取。
         """
         if self._version is None:
-            raise RuntimeError("保存会话前必须先读取")
+            raise MisuseError("保存会话前必须先用 load_session 读取")
         self._version = await self.store.save(
             self.caller.principal,
             self.caller.instance.instance_id,

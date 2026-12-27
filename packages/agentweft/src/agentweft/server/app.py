@@ -6,17 +6,17 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from agentweft.contracts import AgentWeftError
 from agentweft.kernel.services import Platform, assemble
 from agentweft.kernel.upkeep import upkeep
-from agentweft.server import actions, apps, runs
+from agentweft.server import actions, apps, gateway, personal, runs
 from agentweft.server.backend import Backend, CurrentBackend
 from agentweft.server.protocol import TraceMiddleware, on_agentweft_error, on_invalid_request
 from agentweft.storage.actions import ApprovalStore
 from agentweft.storage.database import Database
+from agentweft.storage.errors import DatabaseUnavailableError
 
 
 def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> FastAPI:
@@ -49,7 +49,7 @@ def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> Fa
     app.add_middleware(TraceMiddleware, telemetry=services.telemetry)
     app.add_exception_handler(AgentWeftError, on_agentweft_error)
     app.add_exception_handler(RequestValidationError, on_invalid_request)
-    for module in (apps, runs, actions):
+    for module in (apps, runs, actions, gateway, personal):
         app.include_router(module.router)
     app.add_api_route("/healthz", alive, methods=["GET"], tags=["运行"])
     app.add_api_route("/readyz", ready, methods=["GET"], tags=["运行"])
@@ -69,18 +69,20 @@ async def alive() -> dict[str, str]:
     return {"status": "ok"}
 
 
-async def ready(backend: CurrentBackend) -> JSONResponse:
-    """就绪检查：能否访问数据库。
+async def ready(backend: CurrentBackend) -> dict[str, str]:
+    """就绪检查：配置加载完成即为就绪，同时报告数据库是否可用。
+
+    数据库故障不算未就绪：全部副本共用一个数据库，一起被摘除只会让不依赖它的短请求也中断。
 
     Args:
         backend: 接口依赖。
 
     Returns:
-        可用时为 200，否则为 503。
+        进程状态与数据库状态。
     """
     try:
         async with asyncio.timeout(2):
             await backend.database.call("SELECT 1")
-    except Exception:
-        return JSONResponse({"status": "database unavailable"}, 503)
-    return JSONResponse({"status": "ok"})
+    except (TimeoutError, DatabaseUnavailableError):
+        return {"status": "ok", "database": "unavailable"}
+    return {"status": "ok", "database": "ok"}

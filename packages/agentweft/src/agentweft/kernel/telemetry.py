@@ -210,7 +210,7 @@ def continue_trace(headers: Mapping[str, str]) -> Iterator[None]:
 
 
 def log_failure(what: str, error: BaseException) -> None:
-    """记录意外错误的类型与调用位置。不记录错误说明，其中可能包含业务正文。
+    """记录意外错误的类型与调用位置。错误说明可能包含业务正文，只在 DEBUG 级别输出，供本地开发使用。
 
     Args:
         what: 正在进行的操作。
@@ -218,3 +218,4 @@ def log_failure(what: str, error: BaseException) -> None:
     """
     frames = "".join(traceback.format_tb(error.__traceback__))
     _log.error("%s失败: %s\n%s", what, type(error).__qualname__, frames)
+    _log.debug("%s失败的完整原因", what, exc_info=error)

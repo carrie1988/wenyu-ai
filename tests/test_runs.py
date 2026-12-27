@@ -2,17 +2,30 @@
 
 import functools
 import os
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
 
-from tests.kernel import Kernel, sqlstate, together
+from tests.kernel import Kernel, sqlstate, together, wait_until_blocked
 
 # 并发竞争测试的重复轮数。默认值足以在数秒内覆盖两种先后顺序，发布前验收使用 1000。
 RACE_ROUNDS = int(os.environ.get("RACE_ROUNDS", "150"))
+
+
+def cancel(kernel: Kernel, run_id: uuid.UUID) -> str:
+    """以发起人身份请求取消任务。
+
+    Args:
+        kernel: 内核访问对象。
+        run_id: 任务编号。
+
+    Returns:
+        请求之后的任务状态。
+    """
+    statement = "SELECT agentweft.cancel_run(%s, %s, 'user')"
+    return str(kernel.query("dev_api", statement, kernel.tenant, run_id)[0][0])
 
 
 def test_same_request_key_creates_one_run(kernel: Kernel) -> None:
@@ -92,7 +105,7 @@ def test_stale_worker_cannot_write_anything(kernel: Kernel) -> None:
     writes = [
         ("SELECT agentweft.hold_lease(%s, %s, %s)", key),
         ("SELECT agentweft.renew_run(%s, %s, %s, '30 s')", key),
-        ('SELECT agentweft.append_events(%s, %s, %s, \'[{"kind":"progress"}]\')', key),
+        ("SELECT agentweft.append_events(%s, %s, %s, gen_random_uuid(), '[]')", key),
         (
             'SELECT agentweft.park_run(%s, %s, %s, \'[{"wait_id":"w","kind":"input"}]\')',
             key,
@@ -106,6 +119,30 @@ def test_stale_worker_cannot_write_anything(kernel: Kernel) -> None:
     assert [sqlstate(item) for item in outcomes] == ["AW001"] * 6
     kernel.finish(current)
     assert kernel.run_state(current[0]) == "succeeded"
+
+
+def test_repeated_claim_returns_the_same_run(kernel: Kernel) -> None:
+    """没有收到领取应答时，沿用编号取回同一个任务并续租，不计为崩溃，也不影响其他任务。"""
+    kernel.accept("k")
+    kernel.accept("other")
+    first = kernel.claim("w#1", lease="0 s")
+    assert kernel.claim("w#1", repeated=True) == first
+    second = kernel.claim("w#2")
+    assert first and second and second[0] != first[0]
+    assert kernel.claim("w#3") is None
+    kernel.finish(first)
+
+
+def test_repeated_claim_does_not_return_a_run_taken_over(kernel: Kernel) -> None:
+    """任务已被其他执行者接管时，沿用编号只会领取新的任务。"""
+    kernel.accept("k")
+    lost = kernel.claim("w#1", lease="0 s")
+    current = kernel.claim("w#2")
+    assert lost and current and current[0] == lost[0]
+    assert kernel.claim("w#1", repeated=True) is None
+    kernel.accept("next")
+    fresh = kernel.claim("w#1", repeated=True)
+    assert fresh and fresh[0] != lost[0]
 
 
 def test_crashing_run_stops_after_limit(kernel: Kernel) -> None:
@@ -150,19 +187,6 @@ def test_action_finished_before_park_does_not_block_run(kernel: Kernel) -> None:
     )
 
 
-def wait_until_blocked(kernel: Kernel) -> None:
-    """等到有一条连接正在等待行锁，用来固定并发顺序。
-
-    Args:
-        kernel: 内核访问对象。
-    """
-    deadline = time.monotonic() + 5
-    statement = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
-    while kernel.owner(statement) == [(0,)]:
-        assert time.monotonic() < deadline, "没有出现预期的锁等待"
-        time.sleep(0.01)
-
-
 def test_terminal_event_stays_last_when_action_changes(kernel: Kernel) -> None:
     """任务正在结束时动作发生变化，终态事件仍是最后一条。"""
     run = kernel.running()
@@ -192,18 +216,105 @@ def test_only_due_timers_wake_runs(kernel: Kernel) -> None:
     assert (kernel.run_state(due[0]), kernel.run_state(later[0])) == ("queued", "waiting")
 
 
+def test_runs_that_moved_on_do_not_use_up_the_timer_batch(kernel: Kernel) -> None:
+    """已被输入唤醒的任务仍留有到期的定时器，不能占满每批名额而让其他任务一直不被唤醒。"""
+    past = "2020-01-01T00:00:00Z"
+    answered = kernel.running("answered")
+    waits: list[dict[str, object]] = [
+        {"wait_id": "i", "kind": "input"},
+        {"wait_id": "t", "kind": "timer", "due_at": past},
+    ]
+    kernel.park(answered, waits)
+    kernel.query(
+        "dev_api",
+        "SELECT agentweft.submit_input(%s, %s, 'i', '1')",
+        *(kernel.tenant, answered[0]),
+    )
+    kernel.owner(
+        "UPDATE agentweft.runs SET available_at = 'infinity' WHERE run_id = %s", answered[0]
+    )
+    sleeping = kernel.running("sleeping")
+    kernel.park(sleeping, [{"wait_id": "t", "kind": "timer", "due_at": past}])
+    kernel.query("dev_worker", "SELECT agentweft.wake_due_timers(1)")
+    assert kernel.run_state(sleeping[0]) == "queued"
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [
+        """SELECT agentweft.park_run(%s, %s, %s, '[{"wait_id":"w","kind":"input"}]')""",
+        "SELECT agentweft.requeue_run(%s, %s, %s, '1 s')",
+        "SELECT agentweft.finish_run(%s, %s, %s, 'failed', NULL, '{}')",
+    ],
+)
+def test_cancel_wins_over_everything_but_success(kernel: Kernel, leave: str) -> None:
+    """执行中的任务请求取消后，无论它随后等待、重试还是失败，都以取消结束。"""
+    run = kernel.running()
+    assert cancel(kernel, run[0]) == "running"
+    kernel.query("dev_worker", leave, kernel.tenant, *run)
+    assert kernel.run_state(run[0]) == "cancelled"
+    waits = "SELECT count(*) FROM agentweft.run_waits WHERE run_id = %s"
+    assert kernel.owner(waits, run[0]) == [(0,)]
+
+
+def test_cancelled_run_is_not_handed_to_another_worker(kernel: Kernel) -> None:
+    """请求取消后执行者崩溃，任务直接结束，不再重新执行。"""
+    kernel.accept("k")
+    run = kernel.claim(lease="0 s")
+    assert run and cancel(kernel, run[0]) == "running"
+    assert kernel.claim() is None
+    assert kernel.run_state(run[0]) == "cancelled"
+
+
+def test_cancelled_run_cannot_register_new_actions(kernel: Kernel) -> None:
+    """请求取消后，重放只能取回已有的动作，不能产生新的写入。"""
+    run = kernel.running()
+    known, _, _ = kernel.propose(run, "known")
+    cancel(kernel, run[0])
+    assert kernel.propose(run, "known") == (known, "cancelled", False)
+    with pytest.raises(psycopg.Error) as error:
+        kernel.propose(run, "new")
+    assert sqlstate(error.value) == "AW007"
+
+
+def test_action_registered_while_cancelling_is_cancelled_too(kernel: Kernel) -> None:
+    """取消开始之后、锁定任务之前登记的动作同样被取消，不会留下来被执行。"""
+    run = kernel.running()
+    with ThreadPoolExecutor(1) as pool:
+        with kernel.connection("dev_worker") as connection, connection.transaction():
+            row = connection.execute(
+                "SELECT action_id FROM agentweft.propose_action(%s, %s, %s, 'main', 'user', "
+                "'auth', %s, 'simulator', 'b', '{}', 'd', NULL, NULL)",
+                (kernel.tenant, *run, kernel.operation),
+            ).fetchone()
+            cancelling = pool.submit(cancel, kernel, run[0])
+            wait_until_blocked(kernel)
+        assert cancelling.result() == "running"
+    assert row and kernel.action_state(row[0]) == "cancelled"
+
+
+def test_progress_clears_the_crash_count(kernel: Kernel) -> None:
+    """任务有了新进展后重新计算接管次数；失租的执行者不能清零。"""
+    kernel.accept("k")
+    crashed = [kernel.claim(lease="0 s") for _ in range(4)]
+    current = kernel.claim()
+    assert crashed[-1] and current
+    takeovers = "SELECT takeovers FROM agentweft.runs WHERE run_id = %s"
+    progress = "SELECT agentweft.mark_progress(%s, %s, %s)"
+    with pytest.raises(psycopg.Error) as error:
+        kernel.query("dev_worker", progress, kernel.tenant, *crashed[-1])
+    assert sqlstate(error.value) == "AW001"
+    assert kernel.owner(takeovers, current[0]) == [(4,)]
+    kernel.query("dev_worker", progress, kernel.tenant, *current)
+    assert kernel.owner(takeovers, current[0]) == [(0,)]
+
+
 def test_cancel_racing_with_finish_has_one_terminal_state(kernel: Kernel) -> None:
     """取消与完成同时发生时，只产生一个终态事件。"""
     for index in range(RACE_ROUNDS):
         run = kernel.running(f"k{index}")
         finish = functools.partial(kernel.finish, run)
-        cancel = functools.partial(
-            kernel.query,
-            "dev_api",
-            "SELECT agentweft.cancel_run(%s, %s, 'user')",
-            *(kernel.tenant, run[0]),
-        )
-        outcomes = together([finish, cancel])
+        outcomes = together([finish, functools.partial(cancel, kernel, run[0])])
         assert not [item for item in outcomes if isinstance(item, Exception)]
     terminal = kernel.owner(
         "SELECT run_id, count(*) FROM agentweft.run_events WHERE tenant_id = %s "
@@ -221,7 +332,7 @@ def test_event_sequence_is_contiguous(kernel: Kernel) -> None:
     append = functools.partial(
         kernel.query,
         "dev_worker",
-        "SELECT agentweft.append_events(%s, %s, %s, %s)",
+        "SELECT agentweft.append_events(%s, %s, %s, gen_random_uuid(), %s)",
         *(kernel.tenant, *run, batch),
     )
     together([append] * 20)

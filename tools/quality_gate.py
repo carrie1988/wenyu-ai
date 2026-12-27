@@ -1,4 +1,4 @@
-"""代码可读性门禁（R12）。检查长度上限与说明是否齐全，不判断说明写得对不对。
+"""代码可读性门禁（R12）。检查长度上限、说明是否齐全与豁免数量，不判断说明写得对不对。
 
 决策复杂度由 ruff 的 C901 规则检查，上限见 pyproject.toml。
 
@@ -8,13 +8,18 @@
 
 import ast
 import io
+import re
 import sys
 import tokenize
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 # 单个文件、类、函数的代码行上限，空行、注释和文档字符串不计。
 MAX_FILE_LINES, MAX_CLASS_LINES, MAX_FUNCTION_LINES = 600, 100, 60
+# 框架源码中允许的豁免标记数量，只能减少。每多一处豁免，就少一处自动检查。
+MAX_EXEMPTIONS = 7
+# 豁免检查的标记。
+_EXEMPTION = re.compile(r"# (noqa|type: ignore|pragma: no cover)")
 # 默认检查范围。
 DEFAULT_PATHS = ("packages", "simulators", "examples", "tools", "tests")
 # 类的字段说明写在字段上方注释中的基类。用文档字符串会改变对外 Schema。
@@ -120,6 +125,26 @@ def check_module(module: Module) -> Iterator[str]:
             yield from _check_class(module, item)
         elif isinstance(item, Function.__value__):
             yield from _check_function(module, item)
+
+
+def check_exemptions(modules: Iterable[Module]) -> Iterator[str]:
+    """检查框架源码中的豁免标记是否超出数量。
+
+    Args:
+        modules: 全部已解析的文件。
+
+    Yields:
+        超出时逐个列出位置。
+    """
+    found = [
+        f"{module.path}:{number}: 豁免标记"
+        for module in modules
+        if "packages" in module.path.parts
+        for number, line in enumerate(module.lines, 1)
+        if _EXEMPTION.search(line)
+    ]
+    if len(found) > MAX_EXEMPTIONS:
+        yield from (f"{place}，共 {len(found)} 处，上限 {MAX_EXEMPTIONS}" for place in found)
 
 
 def _exempt(node: ast.stmt) -> bool:
@@ -274,7 +299,9 @@ def main(arguments: list[str]) -> int:
     for item in map(Path, arguments or DEFAULT_PATHS):
         files += [item] if item.is_file() else sorted(item.rglob("*.py"))
     files = [f for f in files if ".venv" not in f.parts and f.stat().st_size > 0]
-    problems = [f"{path}:{text}" for path in files for text in check_module(Module(path))]
+    modules = [Module(path) for path in files]
+    problems = [f"{module.path}:{text}" for module in modules for text in check_module(module)]
+    problems += check_exemptions(modules)
     print("\n".join([*problems, f"检查 {len(files)} 个文件，{len(problems)} 个问题"]))
     return 1 if problems or not files else 0
 

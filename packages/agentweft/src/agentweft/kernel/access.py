@@ -1,5 +1,6 @@
 """权限判断。结果短时缓存，写动作提交前跳过缓存。"""
 
+import asyncio
 import time
 from collections import OrderedDict
 
@@ -9,6 +10,8 @@ from agentweft.kernel.telemetry import log_failure
 
 # 缓存的主体数量上限，超过后淘汰最久未使用的。
 _MAX_ENTRIES = 10_000
+# 查询权限的时限，单位秒。超过按不可用处理，不放行。
+_QUERY_S = 5.0
 
 
 class Access:
@@ -49,7 +52,8 @@ class Access:
             self._cache.move_to_end(key)
             return cached[1]
         try:
-            granted = await self.policy.permissions(principal)
+            async with asyncio.timeout(_QUERY_S):
+                granted = await self.policy.permissions(principal)
         except AgentWeftError:
             raise
         except Exception as error:

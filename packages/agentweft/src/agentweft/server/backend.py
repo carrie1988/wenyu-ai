@@ -1,5 +1,6 @@
 """接口处理函数共用的依赖：内核对象、当前主体与可见性检查。"""
 
+from collections.abc import Set
 from dataclasses import dataclass
 from typing import Annotated, Any
 from uuid import UUID
@@ -8,6 +9,7 @@ from fastapi import Depends, Request
 
 from agentweft.contracts import Principal
 from agentweft.kernel.errors import not_found
+from agentweft.kernel.instances import ResolvedInstance
 from agentweft.kernel.services import Platform, Services
 from agentweft.storage.actions import ActionRecord, ApprovalStore
 from agentweft.storage.database import Database
@@ -33,6 +35,23 @@ class Backend:
     approvals: ApprovalStore
     database: Database
 
+    async def usable_instance(self, principal: Principal, instance_id: str) -> ResolvedInstance:
+        """取得当前主体可以使用的应用实例。
+
+        Args:
+            principal: 当前主体。
+            instance_id: 应用实例编号。
+
+        Returns:
+            应用实例。
+
+        Raises:
+            AgentWeftError: 不存在、已停用或没有应用权限。
+        """
+        instance = self.services.directory.find(principal.tenant_id, instance_id)
+        await self.services.access.require(principal, instance.application.permission)
+        return instance
+
     async def visible_run(self, principal: Principal, run_id: UUID) -> RunView:
         """读取当前主体可以查看的任务。
 
@@ -47,7 +66,7 @@ class Backend:
             AgentWeftError: 不存在或无权查看，两者不作区分。
         """
         view = await self.services.views.get(principal.tenant_id, run_id)
-        if view is None or not await self._may_see(principal, view.subject_id):
+        if view is None or not await self._may_see(principal, {view.subject_id}):
             raise not_found("任务")
         return view
 
@@ -65,21 +84,21 @@ class Backend:
             AgentWeftError: 不存在或无权查看，两者不作区分。
         """
         record = await self.services.actions.get(principal.tenant_id, action_id)
-        if record is None or not await self._may_see(principal, record.principal.subject_id):
+        if record is None or not await self._may_see(principal, record.proposers):
             raise not_found("写动作")
         return record
 
-    async def _may_see(self, principal: Principal, owner: str) -> bool:
-        """判断能否查看他人的内容。
+    async def _may_see(self, principal: Principal, owners: Set[str]) -> bool:
+        """判断能否查看一项内容。
 
         Args:
             principal: 当前主体。
-            owner: 内容所有者。
+            owners: 内容所有者。
 
         Returns:
             本人或运维人员为 True。
         """
-        if principal.subject_id == owner:
+        if principal.subject_id in owners:
             return True
         return OPERATE in await self.services.access.permissions(principal)
 

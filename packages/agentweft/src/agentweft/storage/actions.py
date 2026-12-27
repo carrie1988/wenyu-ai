@@ -2,8 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
@@ -54,6 +53,7 @@ class ActionRecord:
         run_id: 所属任务；由工具网关发起时为 None。
         instance_id: 应用实例编号。
         principal: 发起人。
+        proposers: 提出过同一意图的全部用户，包含发起人。
         operation: 写动作名称。
         business_key: 业务键。
         params: 参数。
@@ -68,6 +68,7 @@ class ActionRecord:
     run_id: UUID | None
     instance_id: str
     principal: Principal
+    proposers: frozenset[str]
     operation: str
     business_key: str
     params: JsonValue
@@ -76,6 +77,10 @@ class ActionRecord:
     receipt: JsonValue
     error: JsonValue
     trace_parent: str | None
+
+
+type Outcome = Literal["succeeded", "failed", "unknown", "manual", "resubmit", "deferred"]
+type ClaimMode = Literal["dispatch", "reconcile"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -90,7 +95,7 @@ class Settlement:
         delay_s: 多久之后可以再次领取，单位秒。
     """
 
-    outcome: str
+    outcome: Outcome
     receipt: JsonValue = None
     error: Mapping[str, JsonValue] | None = None
     delay_s: float = 0.0
@@ -120,7 +125,7 @@ class ActionStore:
         Returns:
             提案凭证。
         """
-        run = (new.lease.run_id, new.lease.epoch) if new.lease else (None, None)
+        run = (new.lease.target_id, new.lease.epoch) if new.lease else (None, None)
         rows = await self.database.call(
             "SELECT * FROM agentweft.propose_action"
             "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
@@ -144,34 +149,44 @@ class ActionStore:
         rows = await self.database.read(
             tenant_id,
             "SELECT action_id, run_id, instance_id, subject_id, auth_ref, operation, "
-            "business_key, params, state, attempts, receipt, error, trace_parent FROM actions "
-            "WHERE tenant_id = %s AND action_id = %s",
+            "business_key, params, state, attempts, receipt, error, trace_parent, "
+            "ARRAY(SELECT e.actor FROM action_events e WHERE e.tenant_id = a.tenant_id "
+            "AND e.action_id = a.action_id AND e.kind IN ('proposed', 'joined')) AS proposers "
+            "FROM actions a WHERE tenant_id = %s AND action_id = %s",
             *(tenant_id, action_id),
         )
         if not rows:
             return None
         row = rows[0]
         principal = Principal(tenant_id, row.pop("subject_id"), row.pop("auth_ref"))
-        return ActionRecord(principal=principal, **{**row, "state": ActionState(row["state"])})
+        proposers, state = frozenset(row.pop("proposers")), ActionState(row.pop("state"))
+        return ActionRecord(principal=principal, proposers=proposers, state=state, **row)
 
     async def claim(
-        self, executor: str, mode: str, operations: Sequence[str], environment: str, lease_s: float
+        self,
+        claim: str,
+        repeated: bool,
+        mode: ClaimMode,
+        operations: Sequence[str],
+        environment: str,
+        lease_s: float,
     ) -> Lease | None:
         """领取一个动作。
 
         Args:
-            executor: 执行者名称。
+            claim: 领取编号，以执行者名称开头。
+            repeated: 是否沿用上一次的编号，取回没有收到应答的领取。
             mode: `dispatch` 提交，`reconcile` 对账。
             operations: 本进程能处理的写动作。
             environment: 目标环境。
             lease_s: 租约时长，单位秒。
 
         Returns:
-            执行权，其中的编号是动作编号；没有可领取的动作时为 None。
+            执行权；没有可领取的动作时为 None。
         """
         rows = await self.database.call(
-            "SELECT * FROM agentweft.claim_action(%s, %s, %s, %s, make_interval(secs => %s))",
-            *(executor, mode, list(operations), environment, lease_s),
+            "SELECT * FROM agentweft.claim_action(%s, %s, %s, %s, make_interval(secs => %s), %s)",
+            *(claim, mode, list(operations), environment, lease_s, repeated),
         )
         if not rows:
             return None
@@ -191,7 +206,7 @@ class ActionStore:
         rows = await self.database.call(
             "SELECT agentweft.settle_action"
             "(%s, %s, %s, %s, %s, %s, %s, make_interval(secs => %s)) AS accepted",
-            *(lease.tenant_id, lease.run_id, lease.epoch, executor, result.outcome),
+            *(lease.tenant_id, lease.target_id, lease.epoch, executor, result.outcome),
             *(Jsonb(result.receipt) if result.receipt is not None else None,),
             *(Jsonb(result.error) if result.error else None, result.delay_s),
         )
@@ -214,24 +229,28 @@ class ActionStore:
             *(tenant_id, action_id),
         )
 
-    async def dispatched_at(self, tenant_id: str, action_id: UUID) -> datetime:
-        """查询最近一次提交的时刻，用于判断是否已超过下游的生效期限。
+    async def unknown_for_s(self, tenant_id: str, action_id: UUID) -> float:
+        """查询最近一次提交的结果不明已持续多久，用于判断是否已超过下游的生效期限。
+
+        从第一次记为结果不明算起，它一定不早于请求发出；从领取算起则可能早很多，造成过早重发。
+        由数据库计算：各执行器的本机时钟可能有偏差。
 
         Args:
             tenant_id: 租户编号。
-            action_id: 动作编号，必须至少提交过一次。
+            action_id: 结果不明的动作。
 
         Returns:
-            带时区的时刻。
+            秒数。
         """
         rows = await self.database.read(
             tenant_id,
-            "SELECT max(created_at) AS at FROM action_events "
-            "WHERE tenant_id = %s AND action_id = %s AND kind = 'dispatch'",
-            *(tenant_id, action_id),
+            "SELECT extract(epoch FROM clock_timestamp() - min(created_at)) AS seconds "
+            "FROM action_events WHERE tenant_id = %s AND action_id = %s AND kind = 'unknown' "
+            "AND event_id > (SELECT max(event_id) FROM action_events "
+            "WHERE tenant_id = %s AND action_id = %s AND kind = 'dispatch')",
+            *(tenant_id, action_id, tenant_id, action_id),
         )
-        moment: datetime = rows[0]["at"]
-        return moment
+        return float(rows[0]["seconds"])
 
     async def sweep(self) -> int:
         """处理过期审批与失联的执行者。

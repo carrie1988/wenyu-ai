@@ -74,13 +74,13 @@ class Criterion(Contract):
         """
         graded = self.metric in (Metric.PASS_RATE, Metric.SCORE)
         if graded != (self.grader_id is not None):
-            raise ValueError("只有通过率与分数需要指定判分器")
+            raise ValueError("grader_id 在 metric 为 pass_rate 或 score 时必填，其他时候不能填写")
         if (self.metric is Metric.SCORE) != (self.score_name is not None):
-            raise ValueError("只有分数需要指定分数名称")
+            raise ValueError("score_name 在 metric 为 score 时必填，其他时候不能填写")
         if (self.metric is Metric.LATENCY_MS) != (self.quantile is not None):
-            raise ValueError("只有耗时需要指定分位数")
+            raise ValueError("quantile 在 metric 为 latency_ms 时必填，其他时候不能填写")
         if self.margin is None and self.limit is None:
-            raise ValueError("允许差值与绝对水平至少填写一项")
+            raise ValueError("margin（最多比基线差多少）与 limit（必须达到的水平）至少填写一项")
         return self
 
 

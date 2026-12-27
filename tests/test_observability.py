@@ -7,16 +7,18 @@ import logging
 import subprocess
 import sys
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
-from agentweft.__main__ import watch_health
+from agentweft.__main__ import update_health
 from agentweft.adapters.observability import HealthGauges, JsonFormatter
 from agentweft.adapters.redaction import Redactor
 from agentweft.contracts import AgentWeftError
 from agentweft.kernel.logcontext import bind_log_context
+from agentweft.kernel.upkeep import background, repeat
 from agentweft.storage.database import Database
 from tests.notices import Notices, publish
 from tests.telemetry import Observed
@@ -129,13 +131,13 @@ def test_health_watch_survives_a_database_outage() -> None:
     async def scenario() -> None:
         """在连不上数据库的情况下采集几个周期。"""
         gauges = HealthGauges()
-        gauges.latest = {"actions_manual": 2.0}
         # 没有打开的连接池与断开的数据库抛出同一类错误。
-        watching = asyncio.create_task(watch_health(Database("dbname=missing"), gauges, 0.01))
-        await asyncio.sleep(0.05)
-        assert gauges.latest == {}
-        assert not watching.done()
-        watching.cancel()
+        update = partial(update_health, Database("dbname=missing"), gauges)
+        async with background(repeat("采集健康指标", update, 0.01)):
+            for _ in range(2):
+                gauges.latest = {"actions_manual": 2.0}
+                await asyncio.sleep(0.05)
+                assert gauges.latest == {}
 
     asyncio.run(scenario())
 

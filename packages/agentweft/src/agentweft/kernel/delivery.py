@@ -1,13 +1,13 @@
 """写动作的提交与对账。
 
-两条规则保证不重复写入：请求可能已经发出时，结果一律先视为不明，再通过对账确认；
-只有确认没有生效，或下游认幂等键时，才会再次提交。
+三条规则保证不重复写入：请求可能已经发出时，结果一律先视为不明，再通过对账确认；
+只有确认没有生效，或下游认幂等键时，才会再次提交；
+提交之前确认执行权足够用完下游时限，否则其他执行器可能同时在提交。
 """
 
 import asyncio
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -26,6 +26,7 @@ from agentweft.kernel.errors import describe
 from agentweft.kernel.services import Services
 from agentweft.kernel.telemetry import Operation, current_trace_parent, log_failure
 from agentweft.storage.actions import ActionRecord, Settlement
+from agentweft.storage.documents import encode
 
 # 没有发出请求时的重试间隔，单位秒。
 _DEFER_S = 10.0
@@ -64,12 +65,15 @@ class Delivery:
         self.services = services
         self.patience = patience
 
-    async def dispatch(self, record: ActionRecord, bound: BoundConnector) -> Settlement:
+    async def dispatch(
+        self, record: ActionRecord, bound: BoundConnector, valid_until: float
+    ) -> Settlement:
         """重新检查权限后提交。
 
         Args:
             record: 动作内容。
             bound: 写动作与连接器。
+            valid_until: 执行权的有效期，使用事件循环时钟。
 
         Returns:
             结论。没有发出请求时不会得出“结果不明”。
@@ -85,6 +89,9 @@ class Delivery:
             return Settlement(outcome="deferred", error=describe(error), delay_s=_DEFER_S)
         except ValidationError:
             return Settlement(outcome="failed", error={"code": ErrorCode.INVALID_INPUT.value})
+        remaining_s = valid_until - asyncio.get_running_loop().time()
+        if remaining_s < bound.connector.capability.timeout_s:
+            return Settlement(outcome="deferred", error={"code": "lease_too_short"})
         return await self._submit(record, bound, data)
 
     async def _submit(
@@ -118,24 +125,25 @@ class Delivery:
                 delay_s=min(max(capability.settle_s, 1.0), _MIN_RECONCILE_S),
             )
 
-    async def reconcile(self, record: ActionRecord, bound: BoundConnector) -> Settlement:
+    async def reconcile(
+        self, record: ActionRecord, bound: BoundConnector, valid_until: float
+    ) -> Settlement:
         """确认一次结果不明的提交是否已经生效。
 
         Args:
             record: 动作内容。
             bound: 写动作与连接器。
+            valid_until: 执行权的有效期，未使用：查询和带幂等键的重发可以安全地重复。
 
         Returns:
             结论。
         """
-        submitted_at = await self.services.actions.dispatched_at(
-            record.principal.tenant_id, record.action_id
-        )
-        age_s = (datetime.now(UTC) - submitted_at).total_seconds()
+        tenant_id = record.principal.tenant_id
+        unknown_s = await self.services.actions.unknown_for_s(tenant_id, record.action_id)
         capability = bound.connector.capability
-        if capability.recovery is Recovery.MANUAL or age_s > self.patience.give_up_s:
+        if capability.recovery is Recovery.MANUAL or unknown_s > self.patience.give_up_s:
             return Settlement(outcome="manual", error={"code": "outcome_unknown"})
-        retry_s = min(max(age_s / 2, _MIN_RECONCILE_S), _MAX_RECONCILE_S)
+        retry_s = min(max(unknown_s / 2, _MIN_RECONCILE_S), _MAX_RECONCILE_S)
         data = bound.action.input.model_validate(record.params)
         if capability.recovery is Recovery.IDEMPOTENT_KEY:
             return await self._resubmit(record, bound, data, retry_s)
@@ -147,7 +155,7 @@ class Delivery:
             # 查询失败的原因写入动作记录，否则运维只能看到“结果不明”。
             reason = _reason(record.operation, error)
             return Settlement(outcome="unknown", error=reason, delay_s=retry_s)
-        if not result.conclusive or age_s <= capability.settle_s:
+        if not result.conclusive or unknown_s <= capability.settle_s:
             return Settlement(outcome="unknown", error={"code": "outcome_unknown"}, delay_s=retry_s)
         if record.attempts >= self.patience.max_submits:
             return Settlement(outcome="manual", error={"code": "too_many_submits"})
@@ -175,8 +183,11 @@ class Delivery:
             await self.services.access.require(principal, bound.action.permission, fresh=True)
         except AgentWeftError as error:
             # 不允许再次提交，但也不能断定首次提交没有生效。
-            outcome = "manual" if error.code is ErrorCode.FORBIDDEN else "unknown"
-            return Settlement(outcome=outcome, error=describe(error), delay_s=retry_s)
+            return Settlement(
+                outcome="manual" if error.code is ErrorCode.FORBIDDEN else "unknown",
+                error=describe(error),
+                delay_s=retry_s,
+            )
         settled = await self._submit(record, bound, data)
         if settled.outcome == "unknown":
             return Settlement(outcome="unknown", error=settled.error, delay_s=retry_s)
@@ -263,10 +274,13 @@ def _receipt(bound: BoundConnector, value: object) -> Any:
 
     Raises:
         ValidationError: 不符合回执契约。
+        UnstorableError: 含有数据库不能保存的值。在这里发现，才能写回带有原因的结论。
     """
     model = bound.action.receipt
     content = value.model_dump() if isinstance(value, BaseModel) else value
-    return to_json(model.model_validate(content))
+    receipt = to_json(model.model_validate(content))
+    encode(receipt)
+    return receipt
 
 
 def _reason(operation: str, error: Exception) -> dict[str, Any]:

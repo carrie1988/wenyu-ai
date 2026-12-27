@@ -9,12 +9,12 @@ dependencies = ["agentweft[runtime,agents]"]
 # 只在开发机和 CI 使用，不进入线上镜像。
 [dependency-groups]
 dev = [
+    "agentweft[testing]",
     "import-linter==2.18",
     "mypy==2.5.0",
+    "pylint==4.0.4",
+    "pytest-cov>=7,<8",
     "types-jsonschema",
-    # 自带 PostgreSQL 16 可执行文件，本地与测试不依赖 Docker。
-    "pixeltable-pgserver==0.7.2",
-    "pytest==9.2.0",
     "ruff==0.17.8",
     "pytest-xdist>=3.9.0",
 ]
@@ -56,6 +56,7 @@ max-complexity = 12
 # 测试使用断言；本地工具只启动固定路径的程序，断言用于收窄类型。
 "tests/**" = ["S101", "S603"]
 "tools/**" = ["S101", "S603"]
+"packages/agentweft/src/agentweft/testing/postgres.py" = ["S603"]
 
 [tool.mypy]
 strict = true
@@ -81,6 +82,23 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
 pythonpath = ["."]
+
+[tool.coverage.run]
+source_pkgs = ["agentweft", "agentweft_eval"]
+branch = true
+
+[tool.coverage.report]
+# 只能提高。命令行入口由测试启动的子进程执行，没有计入。
+fail_under = 90
+skip_covered = true
+
+# 只用来发现重复代码，其他检查由 ruff 与 mypy 完成。
+[tool.pylint."messages control"]
+disable = "all"
+enable = ["duplicate-code"]
+
+[tool.pylint.similarities]
+min-similarity-lines = 8
 
 [tool.importlinter]
 root_packages = ["agentweft", "agentweft_eval", "downstream_sim"]

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx2
 
-from tools.localpg import PG_BIN, LocalPostgres
+from agentweft.testing.postgres import LOGINS, PG_BIN, LocalPostgres
 
 # 仓库根目录。
 ROOT = Path(__file__).resolve().parents[1]
@@ -203,7 +203,9 @@ class Layout:
         """
         env = {
             "NOTICES_DOWNSTREAM_SOCKET": str(self.runtime / "downstream.sock"),
-            "AGENTWEFT_DSN": self.database.dsn(f"dev_{name}", self.name),
+            "AGENTWEFT_DSN": self.database.dsn(LOGINS[name], self.name),
+            # 本地没有真实业务数据，日志显示意外错误的完整说明。
+            "AGENTWEFT_LOG_LEVEL": "DEBUG",
         }
         return Service(self.runtime, name, ("agentweft", name, PLATFORM, *options), env, probe)
 
@@ -212,7 +214,7 @@ class Layout:
         subprocess.run(
             [sys.executable, "-m", "agentweft", "publish", PLATFORM, INSTANCES],
             cwd=ROOT,
-            env={**os.environ, "AGENTWEFT_DSN": self.database.dsn("dev_admin", self.name)},
+            env={**os.environ, "AGENTWEFT_DSN": self.database.dsn(LOGINS["admin"], self.name)},
             check=True,
         )
 
@@ -253,7 +255,7 @@ def status(database: LocalPostgres) -> None:
         "downstream": f"http://127.0.0.1:{SIM_PORT}/docs",
         "api": f"http://127.0.0.1:{API_PORT}/docs",
     }
-    states = [("postgres", database.running(), database.dsn("dev_api"))]
+    states = [("postgres", database.running(), database.dsn(LOGINS["api"]))]
     for item in Layout(database=database).services():
         states.append((item.name, item.running(), where.get(item.name, "")))
     for name, running, address in states:

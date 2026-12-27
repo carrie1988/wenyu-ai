@@ -2,16 +2,20 @@
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable
-
-import psycopg
+from dataclasses import dataclass, field
 
 from agentweft.kernel.catalog import BoundConnector
+from agentweft.kernel.claims import Claims
 from agentweft.kernel.delivery import Delivery, Patience
 from agentweft.kernel.logcontext import bind_log_context
 from agentweft.kernel.services import Services
 from agentweft.kernel.telemetry import continue_trace, log_failure
-from agentweft.storage.actions import ActionRecord, Settlement
+from agentweft.kernel.upkeep import background, repeat
+from agentweft.storage.actions import ActionRecord, ClaimMode, Settlement
+from agentweft.storage.database import persist
+from agentweft.storage.errors import DatabaseUnavailableError
 from agentweft.storage.runs import Lease
 from agentweft.storage.signals import wait
 
@@ -25,6 +29,25 @@ _SWEEP_S = 5.0
 _LEASE_MARGIN_S = 30.0
 # 默认的自动处理界限。
 _DEFAULT_PATIENCE = Patience()
+
+
+@dataclass(slots=True)
+class Lane:
+    """一类处理：提交或对账，各有自己的名额。
+
+    Attributes:
+        mode: 领取方式。
+        handle: 处理函数，参数为动作、连接器与执行权的有效期。
+        busy: 每种写动作正在占用的名额。
+        claiming: 保证逐个领取。
+        claims: 领取记录。
+    """
+
+    mode: ClaimMode
+    handle: Callable[[ActionRecord, BoundConnector, float], Awaitable[Settlement]]
+    claims: Claims
+    busy: Counter[str] = field(default_factory=Counter)
+    claiming: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class Executor:
@@ -73,30 +96,27 @@ class Executor:
 
     async def run(self) -> None:
         """持续处理，直到 `stop` 被调用且已领取的动作全部结束。"""
-        async with asyncio.TaskGroup() as group:
-            for _ in range(self.slots):
-                group.create_task(self._loop("dispatch", self._delivery.dispatch))
-                group.create_task(self._loop("reconcile", self._delivery.reconcile))
-            group.create_task(self._sweep())
+        sweeping = repeat("清理过期审批与失联动作", self.services.actions.sweep, _SWEEP_S)
+        async with background(sweeping), asyncio.TaskGroup() as group:
+            for lane in (
+                Lane("dispatch", self._delivery.dispatch, Claims(self.name)),
+                Lane("reconcile", self._delivery.reconcile, Claims(self.name)),
+            ):
+                for _ in range(self.slots):
+                    group.create_task(self._loop(lane))
 
-    async def _loop(
-        self, mode: str, handle: Callable[[ActionRecord, BoundConnector], Awaitable[Settlement]]
-    ) -> None:
+    async def _loop(self, lane: Lane) -> None:
         """逐个领取并处理动作。
 
         Args:
-            mode: `dispatch` 或 `reconcile`。
-            handle: 处理函数。
+            lane: 提交或对账。
         """
         with self.services.signals.subscribe("actions") as ready:
             while not self._stopping.is_set():
                 try:
-                    lease = await self._claim(mode)
-                    if lease is None:
+                    if not await self._handle_next(lane):
                         await wait(ready, _IDLE_S)
-                        continue
-                    await self._handle(lease, handle)
-                except psycopg.OperationalError:
+                except DatabaseUnavailableError:
                     _log.warning("访问动作账本失败，稍后重试")
                     await asyncio.sleep(_IDLE_S)
                 except Exception as error:
@@ -104,53 +124,78 @@ class Executor:
                     log_failure("处理写动作", error)
                     await asyncio.sleep(_IDLE_S)
 
-    async def _claim(self, mode: str) -> Lease | None:
-        """领取一个动作。
+    async def _handle_next(self, lane: Lane) -> bool:
+        """领取并处理一个动作。
 
         Args:
-            mode: `dispatch` 或 `reconcile`。
+            lane: 提交或对账。
 
         Returns:
-            执行权；没有可处理的动作为 None。
+            是否领到动作。
         """
-        if not self._connectors:
-            return None
-        longest = max(bound.connector.capability.timeout_s for bound in self._connectors.values())
-        return await self.services.actions.claim(
-            self.name, mode, list(self._connectors), self.environment, longest + _LEASE_MARGIN_S
-        )
+        # 逐个领取，各名额才能看到彼此刚刚占用的写动作。
+        async with lane.claiming:
+            operations = self._claimable(lane)
+            if not operations:
+                return False
+            longest_s = max(
+                self._connectors[name].connector.capability.timeout_s for name in operations
+            )
+            lease_s = longest_s + _LEASE_MARGIN_S
+            valid_until = asyncio.get_running_loop().time() + lease_s
+            lease = await lane.claims.ask(
+                lambda claim, repeated: self.services.actions.claim(
+                    claim, repeated, lane.mode, operations, self.environment, lease_s
+                )
+            )
+            if lease is None:
+                return False
+            tenant_id, action_id = lease.tenant_id, lease.target_id
+            record = await persist(
+                lambda: self.services.actions.get(tenant_id, action_id), valid_until
+            )
+            assert record is not None  # noqa: S101 刚刚领取，必然存在
+            lane.busy[record.operation] += 1
+        try:
+            await self._handle(lane, lease, record, valid_until)
+        finally:
+            lane.busy[record.operation] -= 1
+        return True
+
+    def _claimable(self, lane: Lane) -> list[str]:
+        """找出还可以领取的写动作。
+
+        有多种写动作时，每一种最多占用一半名额，下游缓慢的那一种不会让其他写入一起等待。
+
+        Args:
+            lane: 提交或对账。
+
+        Returns:
+            写动作名称。
+        """
+        share = self.slots if len(self._connectors) == 1 else max(1, self.slots // 2)
+        return [name for name in self._connectors if lane.busy[name] < share]
 
     async def _handle(
-        self,
-        lease: Lease,
-        handle: Callable[[ActionRecord, BoundConnector], Awaitable[Settlement]],
+        self, lane: Lane, lease: Lease, record: ActionRecord, valid_until: float
     ) -> None:
         """处理一个动作并写回结论。
 
         Args:
-            lease: 执行权，其中的编号是动作编号。
-            handle: 处理函数。
+            lane: 提交或对账。
+            lease: 执行权。
+            record: 动作内容。
+            valid_until: 执行权的有效期，使用事件循环时钟。
         """
-        record = await self.services.actions.get(lease.tenant_id, lease.run_id)
-        assert record is not None  # noqa: S101 刚刚领取，必然存在
         with (
             bind_log_context(
                 tenant_id=lease.tenant_id, run_id=record.run_id, action_id=record.action_id
             ),
             continue_trace({"traceparent": record.trace_parent or ""}),
         ):
-            settlement = await handle(record, self._connectors[record.operation])
-        if not await self.services.actions.settle(lease, self.name, settlement):
+            settlement = await lane.handle(record, self._connectors[record.operation], valid_until)
+        accepted = await persist(
+            lambda: self.services.actions.settle(lease, self.name, settlement), valid_until
+        )
+        if not accepted:
             _log.warning("动作 %s 的执行权已失效，结果只作为证据保留", record.action_id)
-
-    async def _sweep(self) -> None:
-        """周期处理过期审批与失联的执行者。"""
-        while not self._stopping.is_set():
-            try:
-                await self.services.actions.sweep()
-            except psycopg.OperationalError:
-                _log.warning("清理动作失败，稍后重试")
-            try:
-                await asyncio.wait_for(self._stopping.wait(), _SWEEP_S)
-            except TimeoutError:
-                continue

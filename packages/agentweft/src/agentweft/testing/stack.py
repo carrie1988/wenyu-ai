@@ -132,6 +132,9 @@ class Stack:
 
         Returns:
             任务编号。
+
+        Raises:
+            AssertionError: 接口拒绝了请求。
         """
         async with self.client(user) as client:
             reply = await client.post(
@@ -139,8 +142,7 @@ class Stack:
                 json={"input": to_json(data) if isinstance(data, BaseModel) else dict(data)},
                 headers={"Idempotency-Key": key or f"test-{uuid.uuid4().hex}"},
             )
-        reply.raise_for_status()
-        return str(reply.json()["run_id"])
+        return str(_accepted(reply).json()["run_id"])
 
     async def wait(
         self, user: str, run_id: str, *states: str, timeout_s: float = 20.0
@@ -150,7 +152,7 @@ class Stack:
         Args:
             user: 有权查看任务的用户。
             run_id: 任务编号。
-            states: 期望的状态；省略时等待任务结束。
+            states: 期望的状态，例如 `waiting`、`failed`；省略时期望任务成功。
             timeout_s: 最长等待时间，单位秒。
 
         Returns:
@@ -162,13 +164,32 @@ class Stack:
         limit = time.monotonic() + timeout_s
         async with self.client(user) as client:
             while True:
-                run: dict[str, Any] = (await client.get(f"/v1/runs/{run_id}")).json()
-                finished = run["finished_at"] is not None
-                if run["state"] in states or (finished and not states):
+                run: dict[str, Any] = _accepted(await client.get(f"/v1/runs/{run_id}")).json()
+                if run["state"] in (states or ("succeeded",)):
                     return run
-                if finished or time.monotonic() > limit:
+                if run["finished_at"] or time.monotonic() > limit:
                     raise AssertionError(f"任务状态为 {run['state']}，错误 {run['error']}")
                 await asyncio.sleep(_POLL_S)
+
+    async def answer(self, user: str, run_id: str, value: BaseModel | Mapping[str, Any]) -> None:
+        """回答任务正在等待的输入，对应 `wait_for_input`。
+
+        Args:
+            user: 回答的用户。
+            run_id: 任务编号，必须已进入 `waiting` 状态，并且只在等待一项输入。
+            value: 输入内容。
+
+        Raises:
+            AssertionError: 任务没有在等待输入，或接口拒绝了回答。
+        """
+        async with self.client(user) as client:
+            run = _accepted(await client.get(f"/v1/runs/{run_id}")).json()
+            waits = [item["wait_id"] for item in run["waits"] if item["kind"] == "input"]
+            if len(waits) != 1:
+                raise AssertionError(f"任务状态为 {run['state']}，正在等待 {len(waits)} 项输入")
+            body = to_json(value) if isinstance(value, BaseModel) else dict(value)
+            path = f"/v1/runs/{run_id}/inputs/{waits[0]}"
+            _accepted(await client.post(path, json={"value": body}))
 
     async def decide(self, user: str, action_id: str, *, approve: bool = True) -> None:
         """以某个用户的身份审批写动作。
@@ -179,18 +200,37 @@ class Stack:
             approve: 是否批准。
 
         Raises:
-            AssertionError: 该用户看不到这项审批。
+            AssertionError: 该用户看不到这项审批，或接口拒绝了决定。
         """
         async with self.client(user) as client:
-            pending = (await client.get("/v1/approvals")).json()
+            pending = _accepted(await client.get("/v1/approvals")).json()
             mine = [item for item in pending if str(item["action_id"]) == action_id]
             if not mine:
-                raise AssertionError("审批列表中没有这个写动作")
+                raise AssertionError(
+                    f"{user} 的待审批列表中没有这个写动作：没有它要求的审批角色，或审批已经结束"
+                )
             reply = await client.post(
                 f"/v1/approvals/{mine[0]['approval_id']}/decision",
                 json={"approve": approve, "params_digest": mine[0]["params_digest"]},
             )
-        reply.raise_for_status()
+        _accepted(reply)
+
+
+def _accepted(reply: httpx2.Response) -> httpx2.Response:
+    """确认请求被接受。失败时带上接口给出的原因，否则只能看到状态码。
+
+    Args:
+        reply: 接口的响应。
+
+    Returns:
+        原响应。
+
+    Raises:
+        AssertionError: 请求被拒绝。
+    """
+    if reply.is_error:
+        raise AssertionError(f"{reply.request.url.path} 返回 {reply.status_code}: {reply.text}")
+    return reply
 
 
 async def _publish(platform: Platform, entries: list[InstanceEntry], dsn: str) -> None:

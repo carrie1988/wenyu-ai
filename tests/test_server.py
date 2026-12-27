@@ -1,7 +1,7 @@
 """HTTP 接口：身份与可见性、错误码、事件续读、流式响应、工具网关、Skill 与反馈。"""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,13 +13,10 @@ import httpx2
 from httpx_sse import EventSource
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
-from pydantic import BaseModel
 
 from agentweft.adapters.langgraph import FlowContext, checkpoints, run_graph, wait_until
 from agentweft.contracts import (
     AgentWeftError,
-    Application,
-    Budget,
     ErrorCode,
     Mode,
     ModelReply,
@@ -27,16 +24,11 @@ from agentweft.contracts import (
     Phase,
     Run,
 )
-from agentweft.kernel.catalog import Catalog
-from agentweft.kernel.publication import InstanceEntry
-from agentweft.kernel.services import Platform
-from agentweft.server.app import create_app
-from agentweft.testing import Stack, Users
+from agentweft.testing import Stack
 from tests.notices import Notices, publish
 from tests.serving import connect, listening
+from tests.small import Dsn, Text, application, running
 
-# 由角色得出连接串。
-type Dsn = Callable[[str], str]
 # 事件流断开后续读的次数，与验收目标 K12 一致。
 _RECONNECTS = 200
 
@@ -167,6 +159,30 @@ def test_events_resume_without_gaps_and_stop_after_revocation(dsn: Dsn, short: P
             assert numbers == list(range(2, 2 + len(numbers)))
 
     asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
+def test_resuming_after_the_last_event_ends_at_once(dsn: Dsn, short: Path) -> None:
+    """任务已结束且全部事件都已收到时，续读立即结束，不会一直占住连接。"""
+
+    async def scenario() -> None:
+        """读完全部事件，再从最后一条续读。"""
+        notices = Notices()
+        async with (
+            notices.stack(dsn) as stack,
+            listening(stack, short / "api"),
+            connect(short / "api", "alice") as client,
+        ):
+            run_id, action_id = await publish(notices, stack)
+            await stack.decide("bob", action_id, approve=False)
+            await stack.wait("alice", run_id)
+            path = f"/v1/runs/{run_id}/events"
+            async with client.stream("GET", path) as response:
+                numbers = [number async for _, number, _ in _events(response)]
+            resumed = {"Last-Event-ID": str(numbers[-1])}
+            async with client.stream("GET", path, headers=resumed) as response:
+                assert [event async for event in _events(response)] == []
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 class _Endless:
@@ -300,26 +316,6 @@ def test_feedback_is_linked_to_the_trace(dsn: Dsn) -> None:
     asyncio.run(scenario())
 
 
-def test_readiness_depends_on_the_database(short: Path) -> None:
-    """数据库不可用时未就绪，但进程仍然存活。"""
-
-    async def scenario() -> None:
-        """不连接数据库，直接访问检查接口。"""
-        app = create_app(Notices().platform, f"host={short} dbname=none")
-        transport = httpx2.ASGITransport(app=app)
-        async with httpx2.AsyncClient(transport=transport, base_url="http://x") as client:
-            assert (await client.get("/healthz")).status_code == 200
-            assert (await client.get("/readyz")).status_code == 503
-
-    asyncio.run(scenario())
-
-
-# 只含文字的数据，下面的几个应用共用。
-class Text(BaseModel):
-    # 内容。
-    text: str = ""
-
-
 async def _write(run: Run, data: Text) -> Text:
     """返回 Skill 的正文；分两次加载，用来确认版本固定。
 
@@ -404,36 +400,12 @@ async def _launch(run: Run, data: Text) -> Text:
     return Text(text=f"{ticket.created} {' '.join(kinds)}")
 
 
-def _application(name: str, handler: Any, mode: Mode, **options: Any) -> Application[Text, Text]:
-    """声明一个测试应用。
-
-    Args:
-        name: 名称。
-        handler: 业务入口。
-        mode: 执行方式。
-        options: 其他声明。
-
-    Returns:
-        应用声明。
-    """
-    return Application(
-        name=name,
-        permission="demo",
-        input=Text,
-        output=Text,
-        handler=handler,
-        mode=mode,
-        budget=Budget(wall_s=20, tool_calls=1),
-        **options,
-    )
-
-
 # 等待一段时间的长任务。
-SLEEPER = _application("demo.sleeper", _sleep, Mode.DURABLE)
+SLEEPER = application("sleeper", _sleep)
 # 启动并跟随长任务的短请求。
-LAUNCHER = _application("demo.launcher", _launch, Mode.INLINE, starts=frozenset({"demo.sleeper"}))
+LAUNCHER = application("launcher", _launch, Mode.INLINE, starts=frozenset({"sleeper"}))
 # 使用个人 Skill 的短请求。
-WRITER = _application("demo.writer", _write, Mode.INLINE, skills=True)
+WRITER = application("writer", _write, Mode.INLINE, skills=True)
 
 
 def _demo(dsn: Dsn) -> AbstractAsyncContextManager[Stack]:
@@ -445,22 +417,8 @@ def _demo(dsn: Dsn) -> AbstractAsyncContextManager[Stack]:
     Returns:
         框架进程的上下文管理器。
     """
-    catalog = Catalog("1.0.0")
-    for application in (SLEEPER, LAUNCHER, WRITER):
-        catalog.add(application)
-    users = Users({"alice": {"demo"}, "bob": {"demo"}})
-    entries = [
-        InstanceEntry(tenant="local", id="sleeper", application="demo.sleeper"),
-        InstanceEntry(
-            tenant="local",
-            id="launcher",
-            application="demo.launcher",
-            config={"starts": {"demo.sleeper": "sleeper"}},
-        ),
-        InstanceEntry(tenant="local", id="writer", application="demo.writer"),
-    ]
-    platform = Platform(catalog=catalog, identity=users, access=users)
-    return Stack.running(platform, entries, dsn)
+    config = {"launcher": {"starts": {"sleeper": "sleeper"}}}
+    return running(dsn, SLEEPER, LAUNCHER, WRITER, config=config)
 
 
 def test_short_request_starts_and_follows_a_waiting_run(dsn: Dsn) -> None:

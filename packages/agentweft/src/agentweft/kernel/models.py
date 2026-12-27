@@ -25,6 +25,8 @@ from agentweft.kernel.tools import Caller, timed_out
 
 # 结构化输出不符合契约时，最多调用模型的总次数。
 _STRUCTURED_ATTEMPTS = 3
+# 请模型改正时的说明，后接具体问题。
+_CORRECTION = "输出不符合要求的 JSON 格式，请只返回修正后的 JSON。问题如下：\n"
 
 type ChatMessage = Mapping[str, JsonValue]
 
@@ -88,6 +90,8 @@ class ModelCalls:
                 try:
                     async with asyncio.timeout(request.timeout_s):
                         reply = await source.client.complete(request)
+                except AgentWeftError:
+                    raise
                 except Exception as error:
                     raise _normalized(caller, request.model, error) from error
             self._record(caller, request.model, reply, span)
@@ -115,9 +119,12 @@ class ModelCalls:
         gate = self.gates.enter(f"model:{source.ref}", source.max_concurrency)
         with observed as span:
             async with gate, aclosing(source.client.stream(request)) as pieces:
-                while piece := await _next_piece(caller, request.model, pieces, begun=bool(last)):
+                while piece := await _next_piece(caller, request, pieces, begun=bool(last)):
+                    # 用量在最后一段。先记为“没有报告”，中途失败或调用方提前结束时才不会漏记。
+                    caller.meter.unreported_calls += last is None
                     last = piece
                     yield piece
+            caller.meter.unreported_calls -= last is not None
             self._record(caller, request.model, last or ModelReply(), span)
 
     async def generate[Out: BaseModel](
@@ -136,7 +143,7 @@ class ModelCalls:
         Raises:
             AgentWeftError: 模型失败，或多次输出仍不符合契约。
         """
-        messages = list(prompt.messages)
+        messages, problems = list(prompt.messages), ""
         for _ in range(_STRUCTURED_ATTEMPTS):
             reply = await self.complete(
                 caller,
@@ -147,12 +154,15 @@ class ModelCalls:
             try:
                 return output.model_validate_json(_unfenced(reply.text))
             except ValidationError as error:
+                problems = _problems(error)
                 messages += [
                     {"role": "assistant", "content": reply.text},
-                    {"role": "user", "content": _correction(error)},
+                    {"role": "user", "content": f"{_CORRECTION}{problems}"},
                 ]
         raise AgentWeftError(
-            ErrorCode.UPSTREAM_INVALID, "模型多次输出不符合契约", phase=Phase.RESULT
+            ErrorCode.UPSTREAM_INVALID,
+            f"模型连续 {_STRUCTURED_ATTEMPTS} 次输出不符合 {output.__name__}: {problems}",
+            phase=Phase.RESULT,
         )
 
     def _prepare(self, caller: Caller, prompt: Prompt) -> tuple[ModelSource, ModelRequest]:
@@ -203,13 +213,13 @@ class ModelCalls:
 
 
 async def _next_piece(
-    caller: Caller, model: str, pieces: AsyncIterator[ModelReply], *, begun: bool
+    caller: Caller, request: ModelRequest, pieces: AsyncIterator[ModelReply], *, begun: bool
 ) -> ModelReply | None:
-    """在剩余时间内取得下一段回复。
+    """取得下一段回复。每一段都单独计时，模型停住不动时能及时发现。
 
     Args:
         caller: 调用方。
-        model: 模型名。
+        request: 本次请求，时限用于等待每一段。
         pieces: 模型客户端的输出。
         begun: 是否已经收到过内容。
 
@@ -220,12 +230,14 @@ async def _next_piece(
         AgentWeftError: 超时或模型失败。已经收到过内容时阶段为 `RESULT`，此时不能改用其他模型。
     """
     try:
-        async with asyncio.timeout(caller.meter.remaining_s()):
+        async with asyncio.timeout(min(request.timeout_s, caller.meter.remaining_s())):
             return await anext(pieces, None)
+    except AgentWeftError as error:
+        error.phase = Phase.RESULT if begun else error.phase
+        raise
     except Exception as error:
-        failure = _normalized(caller, model, error)
-        if begun:
-            failure.phase = Phase.RESULT
+        failure = _normalized(caller, request.model, error)
+        failure.phase = Phase.RESULT if begun else failure.phase
         raise failure from error
 
 
@@ -246,7 +258,7 @@ def _attributes(prompt: Prompt) -> dict[str, str | int]:
 
 
 def _normalized(caller: Caller, model: str, error: Exception) -> AgentWeftError:
-    """把模型客户端的错误归一。
+    """把模型客户端的意外错误归一。
 
     Args:
         caller: 调用方。
@@ -256,8 +268,6 @@ def _normalized(caller: Caller, model: str, error: Exception) -> AgentWeftError:
     Returns:
         框架错误。
     """
-    if isinstance(error, AgentWeftError):
-        return error
     if isinstance(error, TimeoutError):
         return timed_out(caller.meter, model)
     log_failure(f"模型 {model}", error)
@@ -279,16 +289,15 @@ def _unfenced(text: str) -> str:
     return body
 
 
-def _correction(error: ValidationError) -> str:
-    """把校验问题写成给模型的说明。
+def _problems(error: ValidationError) -> str:
+    """列出校验问题。
 
     Args:
         error: 校验错误。
 
     Returns:
-        列出字段与原因的文字，不重复模型的错误输出。
+        字段与原因，不包含模型的错误输出。
     """
-    problems = "\n".join(
-        f"- {'.'.join(map(str, item['loc'])) or '整体'}: {item['msg']}" for item in error.errors()
+    return "; ".join(
+        f"{'.'.join(map(str, item['loc'])) or '整体'}: {item['msg']}" for item in error.errors()
     )
-    return f"输出不符合要求的 JSON 格式，请只返回修正后的 JSON。问题如下：\n{problems}"

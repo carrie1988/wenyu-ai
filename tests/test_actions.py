@@ -1,11 +1,14 @@
 """受控写入的去重、审批、执行与对账测试，全部使用真实 PostgreSQL。"""
 
+import asyncio
 import functools
 import uuid
 
 import psycopg
 import pytest
 
+from agentweft.storage.actions import ActionStore
+from agentweft.storage.database import Database
 from tests.kernel import Kernel, sqlstate, together
 
 # 需要审批的提案参数。
@@ -43,7 +46,7 @@ def test_one_action_per_business_intent(kernel: Kernel) -> None:
     assert sum(item[2] for item in results) == 1
     with pytest.raises(psycopg.Error) as error:
         kernel.propose(run, "alarm-1", digest="changed")
-    assert sqlstate(error.value) == "AW002"
+    assert sqlstate(error.value) == "AW010"
 
 
 def test_replay_returns_rejected_action_but_new_run_can_retry(kernel: Kernel) -> None:
@@ -62,13 +65,14 @@ def test_invalid_approvals_never_execute(kernel: Kernel) -> None:
     """发起人自批、参数摘要不符、过期和重复决定都被拒绝，动作不会执行。"""
     run = kernel.running()
     action_id, _, _ = kernel.propose(run, "alarm-3", approval=APPROVAL)
-    for subject, digest in (("user", "d"), ("boss", "changed")):
+    for subject, digest, code in (("user", "d", "AW009"), ("boss", "changed", "AW008")):
         with pytest.raises(psycopg.Error) as error:
             decide(kernel, action_id, subject, digest)
-        assert sqlstate(error.value) == "AW006"
+        assert sqlstate(error.value) == code
     decide(kernel, action_id, "boss")
-    with pytest.raises(psycopg.Error):
+    with pytest.raises(psycopg.Error) as error:
         decide(kernel, action_id, "boss")
+    assert sqlstate(error.value) == "AW006"
     assert kernel.action_state(action_id) == "approved"
 
     expired, _, _ = kernel.propose(run, "alarm-4", approval={**APPROVAL, "ttl_s": 0})
@@ -101,6 +105,51 @@ def test_lost_executor_leads_to_reconciliation_not_resubmission(kernel: Kernel) 
     assert late == [("A1",)]
     assert kernel.settle(current, "succeeded") is True
     assert kernel.action_state(action_id) == "succeeded"
+
+
+def test_repeated_claim_returns_the_same_action(kernel: Kernel) -> None:
+    """没有收到领取应答时，沿用编号取回同一个动作并续租，不转为结果不明。"""
+    action_id, _, _ = kernel.propose(kernel.running(), "alarm-7")
+    first = kernel.claim_action(lease="0 s")
+    assert kernel.claim_action(repeated=True) == first
+    kernel.query("dev_executor", "SELECT agentweft.sweep_actions(1000)")
+    assert kernel.action_state(action_id) == "dispatching"
+    assert kernel.settle(first, "succeeded")
+
+
+def test_repeated_claim_never_dispatches_an_unknown_action(kernel: Kernel) -> None:
+    """动作已转为结果不明时，沿用提交的编号也不能再次提交。"""
+    kernel.propose(kernel.running(), "alarm-8")
+    kernel.claim_action(lease="0 s")
+    kernel.query("dev_executor", "SELECT agentweft.sweep_actions(1000)")
+    with pytest.raises(AssertionError):
+        kernel.claim_action(repeated=True)
+    kernel.claim_action("reconcile")
+    with pytest.raises(AssertionError):
+        kernel.claim_action(repeated=True)
+
+
+def test_settling_time_starts_after_the_request_was_sent(kernel: Kernel) -> None:
+    """生效期限从结果不明算起：领取与发出之间可能隔了很久，从领取算起会过早重发。"""
+    action_id, _, _ = kernel.propose(kernel.running(), "alarm-9")
+    action = kernel.claim_action()
+    kernel.owner(
+        "UPDATE agentweft.action_events SET created_at = created_at - interval '1 hour' "
+        "WHERE action_id = %s",
+        action_id,
+    )
+    kernel.settle(action, "unknown")
+
+    async def scenario() -> float:
+        """查询已持续多久。"""
+        database = Database(kernel.database.dsn("dev_executor"))
+        await database.open()
+        try:
+            return await ActionStore(database).unknown_for_s(kernel.tenant, action_id)
+        finally:
+            await database.close()
+
+    assert 0 <= asyncio.run(scenario()) < 60
 
 
 def test_resubmission_requires_confirmed_absence(kernel: Kernel) -> None:
