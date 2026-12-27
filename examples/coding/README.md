@@ -91,8 +91,8 @@ flowchart LR
 
 | 对象 | 规则 |
 |---|---|
-| 文件写入 | 只能写工作区、临时目录、专用缓存与用户自己的记忆目录。不能修改 `.git` |
-| 文件读取 | 看不到凭据目录、`.env`、其他用户的工作区与记忆、本应用的状态目录 |
+| 文件写入 | 只能写工作区、自己的临时文件、专用缓存与用户自己的记忆目录。不能修改 `.git` |
+| 文件读取 | 看不到凭据目录、`.env`、其他用户的工作区与记忆、本应用的状态目录、其他程序的临时文件 |
 | 网络 | 沙箱内完全断网。读取网页、搜索与远程 MCP 由 Worker 进程发出，默认需要审批 |
 | 环境变量 | 只传允许的变量，模型密钥与数据库口令不会传给命令 |
 | 沙箱外的命令 | 每次都要用户批准，任何审批方式下都不例外 |
@@ -163,6 +163,7 @@ macOS 使用系统自带的 Seatbelt。Linux 需要安装 bubblewrap，并允许
 - 工作区、状态目录与用户记忆在 Worker 所在的机器上。运行多个 Worker 时，需要共享存储，或只部署一个 Worker。
 - Linux 上不阻止新建名为 `.env` 的文件；`node_modules`、`.venv` 等依赖目录内的 `.env` 不会遮盖。
 - 不支持 `.git` 指向其他目录的 Git worktree。
+- macOS 沙箱内不能使用前缀带点号的 `mktemp -t demo.sh`；`mktemp`、`mktemp -d` 与 `mktemp -t demo` 可用。
 - 模型在沙箱外执行的命令没有技术限制，安全性依靠用户逐条批准。
 - 代码解释器由脚本发起的读取，不经过审批，也不计入工具次数，但仍在沙箱内。
 - 不提供 dcode 的 hooks：它们由 dcode 自己的客户端执行。
@@ -174,7 +175,7 @@ macOS 使用系统自带的 Seatbelt。Linux 需要安装 bubblewrap，并允许
 |---|---|
 | 自动化测试：[Agent](../../tests/test_coding_agent.py)、[客户端](../../tests/test_coding_client.py)、[规则](../../tests/test_coding_rules.py)、[沙箱](../../tests/test_coding_sandbox.py)、[dcode 适配](../../tests/test_dcode.py) | 使用预先写好的模型回复，全部通过 |
 | Linux 真实沙箱：bubblewrap 0.4.1，非特权用户 | 上面五组测试全部通过，1 项只适用于 macOS，已跳过 |
-| macOS Seatbelt 的真实拦截 | **待确认**，在系统自带的终端（不是编辑器内置终端）执行 `uv run pytest -rs tests/test_coding_sandbox.py`，18 项都不应跳过 |
+| macOS 真实沙箱：27.0.1 的 Seatbelt | 沙箱测试 27 项全部通过。要在系统自带的终端执行 `uv run pytest -rs tests/test_coding_sandbox.py`；编辑器内置的终端可能不能启动沙箱，其中 19 项会跳过 |
 | 真实模型：Qwen3.8-27B，在上述 Linux 环境中 | 下表各跑一次 |
 
 | 场景 | 结果 |

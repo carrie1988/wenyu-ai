@@ -6,9 +6,11 @@
 import asyncio
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -130,6 +132,45 @@ def test_confinement_blocks(boundary: Boundary, command: str) -> None:
     assert (boundary.private.parent / "changes.json").read_text() == "SECRET\n"
 
 
+@pytest.fixture
+def others() -> Iterator[list[Path]]:
+    """在本机程序共用的临时目录中，放入其他程序的文件。
+
+    Yields:
+        文件，结束后删除。
+    """
+    places = {Path(tempfile.gettempdir()).resolve(), Path("/", "tmp").resolve()}
+    # 后一种与 `mktemp` 的随机名称相似，实际是许多系统程序使用的固定名称。
+    names = (f"agentweft-{uuid4().hex}", f"com.example.{uuid4().hex[:10]}")
+    files = [place / name for place in places for name in names]
+    for file in files:
+        file.write_text("SECRET\n")
+    yield files
+    for file in files:
+        file.unlink()
+
+
+def test_shared_temporary_files_are_out_of_reach(boundary: Boundary, others: list[Path]) -> None:
+    """其他程序的临时文件不能读取、改写或列出，否则命令可以影响沙箱外的程序；`mktemp` 仍然可用。"""
+    sandbox = _sandbox(boundary)
+
+    async def scenario() -> None:
+        """逐一尝试，再使用系统自带的 `mktemp`。"""
+        await sandbox.prepare()
+        for file in others:
+            for command in (f"cat {file}", f"echo x > {file}", f"echo x > {file}-new"):
+                assert "SECRET" not in (await sandbox.aexecute(command, timeout=20)).output
+            listed = await sandbox.aexecute(f"ls {file.parent}", timeout=20)
+            assert file.name not in listed.output
+        made = 'made=$(mktemp -d) && echo ok > "$made/a" && cat "$made/a" && rm -r "$made"'
+        assert (await sandbox.aexecute(made, timeout=20)).output.strip() == "ok"
+
+    asyncio.run(scenario())
+    for file in others:
+        assert file.read_text() == "SECRET\n"
+        assert not file.with_name(f"{file.name}-new").exists()
+
+
 def test_confinement_allows_normal_development(boundary: Boundary) -> None:
     """工作区可以读写，临时目录与缓存可用，Git 可以读取。"""
     sandbox = _sandbox(boundary)
@@ -142,11 +183,13 @@ def test_confinement_allows_normal_development(boundary: Boundary) -> None:
             "mktemp && echo x > $TMPDIR/a && mkdir -p $UV_CACHE_DIR",
             "python3 -c 'import tempfile; tempfile.TemporaryFile()'",
             "cat .git/config",
+            "git --version",
             f"cat {boundary.memory}/AGENTS.md && echo x > {boundary.memory}/new",
             f"cat {boundary.plugins}/AGENTS.md",
         ):
             result = await sandbox.aexecute(command, timeout=20)
             assert result.exit_code == 0, result.output
+            assert "error" not in result.output
         update = FileUpdate(str(boundary.workspace / "main.py"), b"LIMIT = 1\n", b"LIMIT = 2\n")
         assert await sandbox.replace([update]) is None
         # 有一个文件不允许修改时，已经写入的文件要还原。

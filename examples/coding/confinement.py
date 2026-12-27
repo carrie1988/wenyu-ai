@@ -1,7 +1,7 @@
 """沙箱策略：命令能读写什么、能看到哪些环境变量，以及如何转换成系统沙箱的参数。
 
 策略与拒读清单移植自 Harnessix 的原生进程沙箱（见 PROVENANCE.md），并做了精简。与原实现相比，
-增加了对其他用户工作区的隔离，默认不放行本机端口。
+增加了对其他用户工作区与共用临时目录的隔离，默认不放行本机端口。
 """
 
 import os
@@ -90,8 +90,13 @@ _SEATBELT_ENV_FILES = (
     '(deny file-read* file-write* (require-all (regex #"/\\.[Ee][Nn][Vv](\\.[^/]*)?$")'
     " (vnode-type REGULAR-FILE)))"
 )
-# `confstr` 中当前用户临时目录的编号。macOS 自带的 `mktemp` 不读 TMPDIR，只在这里创建文件。
+# `confstr` 中当前用户临时目录的编号。本机的全部程序共用它，因此不能整个放行：其中的 `xcrun_db`
+# 决定了沙箱外的 `git` 与 `clang` 实际执行哪个程序。
 _DARWIN_USER_TEMP_DIR = 65537
+# macOS 自带的 `mktemp` 不读 TMPDIR，只在共用的临时目录中创建文件，名称以点号与 10 个随机字符结尾。
+# 目录本身不能列出，因此命令无法得知其他程序的随机名称。前缀不允许含点号，否则会放行
+# `com.apple.calaccessd` 这类固定名称的目录；代价是 `mktemp -t demo.sh` 不可用。
+_SEATBELT_MKTEMP = f'(regex #"/T/[^/.]+\\.{"[A-Za-z0-9]" * 10}(/|$)")'
 
 # 查找 `.env` 时不进入的依赖与构建目录。
 _SKIPPED = frozenset(
@@ -211,11 +216,14 @@ def seatbelt(boundary: Boundary, cwd: Path, command: Sequence[str]) -> list[str]
         parameters.update(zip(names, paths, strict=True))
         return " ".join(f'(subpath (param "{name}"))' for name in names)
 
-    temporary = Path(os.confstr(_DARWIN_USER_TEMP_DIR) or boundary.private).resolve()
-    visible = f"(require-any {subpaths(*boundary.writable, boundary.plugins)})"
+    shared = Path(os.confstr(_DARWIN_USER_TEMP_DIR) or "/private/tmp").resolve()
+    writable = f"{subpaths(*boundary.writable)} (require-all {subpaths(shared)} {_SEATBELT_MKTEMP})"
+    # `git` 等命令要读取 `xcrun_db` 才能找到实际的程序。
+    visible = f"(require-any {writable} {subpaths(boundary.plugins, shared / 'xcrun_db')})"
+    hidden = subpaths(*boundary.hidden, shared, Path("/private/tmp"))
     rules = [
         *_SEATBELT_BASE,
-        f"(allow file-write* {subpaths(*boundary.writable, temporary)})",
+        f"(allow file-write* {writable})",
         f"(allow network* (local unix-socket {subpaths(boundary.private)}))",
         f"(allow network* (remote unix-socket {subpaths(boundary.private)}))",
     ]
@@ -228,7 +236,7 @@ def seatbelt(boundary: Boundary, cwd: Path, command: Sequence[str]) -> list[str]
         f"(deny file-write* {subpaths(boundary.workspace / '.git')})",
         # 属性仍可查询，否则程序逐级解析工作区路径时会失败；目录内容与文件内容不可读。
         "(deny file-read-data file-read-xattr file-write*"
-        f" (require-all (require-any {subpaths(*boundary.hidden)}) (require-not {visible})))",
+        f" (require-all (require-any {hidden}) (require-not {visible})))",
         f"(deny file-read* file-write* {subpaths(*boundary.credentials)})",
         _SEATBELT_ENV_FILES,
     ]
