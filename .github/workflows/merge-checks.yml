@@ -27,7 +27,7 @@ jobs:
             system: ubuntu-26.04
             commands: check
           - name: 代码检查与测试（macOS）
-            system: macos-26
+            system: macos-15
             commands: check
           - name: 变异检查与并发测试
             system: ubuntu-26.04
