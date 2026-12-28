@@ -5,7 +5,7 @@ version = "0.1.0"
 description = "AgentWeft 应用的离线评测：冻结计划、配对执行、判分、给出能否上线的结论"
 requires-python = ">=3.14"
 dependencies = [
-    "agentweft",
+    "agentweft[runtime]",
     "httpx2==2.18.2",
     "langsmith==0.18.3",
     "numpy>=2.3,<3",

@@ -197,6 +197,23 @@ def test_processes_stop_in_time_when_asked(processes: Processes) -> None:
         assert time.monotonic() - started < 8, name
 
 
+def test_open_subscriptions_do_not_delay_the_stop(processes: Processes) -> None:
+    """有人正在订阅任务事件时，接口进程仍在几秒内退出；订阅正常结束，客户端可以带着序号重新连接。"""
+    run_id = processes.start_run()
+    until(lambda: processes.run(run_id)["state"] == "waiting")
+    with (
+        processes.client("api", "alice") as client,
+        client.stream("GET", f"/v1/runs/{run_id}/events") as reply,
+    ):
+        lines = reply.iter_lines()
+        next(lines)
+        started = time.monotonic()
+        processes.services["api"].stop()
+        assert time.monotonic() - started < 8
+        # 连接被强行切断时，这里会抛出异常。
+        list(lines)
+
+
 def test_streamed_answer_arrives_piece_by_piece(processes: Processes) -> None:
     """经过真实网络服务时，流式回答逐段到达，最后一条带有业务结果与用量。"""
     kinds = []

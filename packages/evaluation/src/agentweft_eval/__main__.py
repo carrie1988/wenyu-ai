@@ -5,6 +5,11 @@
     python -m agentweft_eval run 模块:套件 目录
     python -m agentweft_eval report 模块:套件 目录
     python -m agentweft_eval consistency 目录 判分器 判分器
+    python -m agentweft_eval publish 目录
+
+`publish` 把分数写回 Langfuse，地址与项目密钥来自环境变量 `LANGFUSE_HOST`、
+`LANGFUSE_PUBLIC_KEY` 与 `LANGFUSE_SECRET_KEY`；`LANGFUSE_TRACING_ENVIRONMENT` 是链路所在的环境，
+默认 `default`。
 
 `report` 的退出码：0 通过，1 不通过，2 待验证；其他命令成功为 0。无法执行时为 3。
 """
@@ -12,15 +17,18 @@
 import argparse
 import asyncio
 import importlib
+import os
 import sys
 import traceback
 from pathlib import Path
 
+import httpx2
 import langsmith
 
 from agentweft_eval.errors import EvaluationError
 from agentweft_eval.evidence import Evidence
 from agentweft_eval.files import read_model, write_model, write_text
+from agentweft_eval.langfuse import publish_scores
 from agentweft_eval.rendering import render
 from agentweft_eval.report import Report, consistency, grade
 from agentweft_eval.runner import run
@@ -73,7 +81,30 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("directory", type=Path, help="证据目录")
     command.add_argument("first", help="判分器编号")
     command.add_argument("second", help="判分器编号")
+    command = commands.add_parser("publish", help="把分数写回 Langfuse 的对应链路")
+    command.add_argument("directory", type=Path, help="证据目录，须已生成报告")
     return parser
+
+
+async def publish(report: Report) -> int:
+    """把分数写回环境变量指定的 Langfuse 项目。
+
+    Args:
+        report: 报告。
+
+    Returns:
+        写入的分数个数。
+
+    Raises:
+        EvaluationError: 缺少环境变量，或写入失败。
+    """
+    names = ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")
+    host, public, secret = (os.environ.get(name, "") for name in names)
+    if not (host and public and secret):
+        raise EvaluationError("langfuse_missing", f"缺少环境变量，需要 {'、'.join(names)}")
+    async with httpx2.AsyncClient(base_url=host, auth=(public, secret)) as client:
+        environment = os.environ.get("LANGFUSE_TRACING_ENVIRONMENT", "default")
+        return await publish_scores(report, client, environment)
 
 
 def execute(arguments: argparse.Namespace) -> int:
@@ -104,6 +135,9 @@ def execute(arguments: argparse.Namespace) -> int:
         case "consistency":
             result = consistency(read_model(report_path, Report), arguments.first, arguments.second)
             print(result.model_dump_json(indent=2))
+        case "publish":
+            count = asyncio.run(publish(read_model(report_path, Report)))
+            print(f"已写回 {count} 个分数")
     return 0
 
 

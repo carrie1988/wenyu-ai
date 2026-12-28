@@ -71,7 +71,8 @@ def _finding(item: Finding, criterion: Criterion, note: str) -> Sequence[str]:
     numbers = (item.candidate, item.baseline, item.loss, item.loss_upper)
     limits = (criterion.margin, criterion.limit)
     values = map(_number, (*numbers, *limits))
-    return (f"{item.criterion}{note}", _LABELS[item.decision], *values, item.reason)
+    scope = f"（仅 {criterion.label}）" if criterion.label else ""
+    return (f"{item.criterion}{scope}{note}", _LABELS[item.decision], *values, item.reason)
 
 
 def _reasons(report: Report) -> Iterator[str]:
@@ -234,7 +235,9 @@ def _number(value: float | None) -> str:
         value: 数值。
 
     Returns:
-        四位有效数字；没有时为短横线。
+        四位有效数字，一千及以上写到整数；没有时为短横线。
     """
+    if value is None:
+        return "—"
     # 加 0 使负零显示为 0。
-    return "—" if value is None else f"{value + 0:.4g}"
+    return f"{value + 0:.4g}" if abs(value) < 1000 else f"{value:.0f}"

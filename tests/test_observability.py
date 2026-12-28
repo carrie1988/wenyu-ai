@@ -2,10 +2,13 @@
 
 import asyncio
 import base64
+import dataclasses
 import json
 import logging
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -14,10 +17,11 @@ from uuid import uuid4
 import pytest
 from opentelemetry import trace
 
-from agentweft.__main__ import update_health
+from agentweft.__main__ import drain_s, update_health
+from agentweft.adapters import observability
 from agentweft.adapters.observability import HealthGauges, JsonFormatter
 from agentweft.adapters.redaction import Redactor
-from agentweft.contracts import AgentWeftError
+from agentweft.contracts import AgentWeftError, Budget, Mode
 from agentweft.kernel.logcontext import bind_log_context
 from agentweft.kernel.telemetry import Telemetry
 from agentweft.kernel.upkeep import background, repeat
@@ -209,6 +213,104 @@ started = time.perf_counter()
 stop()
 print(json.dumps({"p99_ms": times[296] * 1000, "stop_s": time.perf_counter() - started}))
 """
+
+
+# 在独立进程中运行：真实的接口命令，只替换平台、应用与发送剩余数据的函数。
+_STOPPED = """
+import argparse, os, threading
+from types import SimpleNamespace
+import agentweft.__main__ as command
+
+async def app(scope, receive, send):
+    while (await receive())["type"] != "lifespan.shutdown":
+        await send({"type": "lifespan.startup.complete"})
+        print("ready", flush=True)
+    await send({"type": "lifespan.shutdown.complete"})
+
+app.state = SimpleNamespace(backend=SimpleNamespace(stopping=threading.Event()))
+os.environ["AGENTWEFT_DSN"] = "x"
+command.observe = lambda _: lambda: print("sent", flush=True)
+command.load_platform = lambda _: None
+command.create_app = lambda *_: app
+command.run_api(argparse.Namespace(platform="x", host="127.0.0.1", port=0, uds=None, drain=1))
+"""
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_remaining_data_is_sent_when_asked_to_stop(number: signal.Signals) -> None:
+    """部署平台用 SIGTERM 停止接口进程，退出前同样要发送剩余的链路与指标。"""
+    with subprocess.Popen(
+        [sys.executable, "-c", _STOPPED],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ) as process:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "ready\n"
+        # 等到服务开始处理信号。
+        time.sleep(0.5)
+        process.send_signal(number)
+        output = process.communicate(timeout=10)[0]
+    assert output == "sent\n"
+    if number is signal.SIGTERM:
+        assert process.returncode == 0
+
+
+def test_stopping_waits_for_the_longest_short_request() -> None:
+    """没有指定等待时间时按短请求的时限推算；长任务由 Worker 执行，不影响接口进程。"""
+    platform = Notices().platform
+    applications = platform.catalog.applications
+    for wall_s, expected in ((1, 20), (120, 125)):
+        for name, item in applications.items():
+            limit = wall_s if item.mode is Mode.INLINE else 9000
+            budget = Budget(wall_s=limit, tool_calls=1)
+            applications[name] = dataclasses.replace(item, budget=budget)
+        assert drain_s(platform) == expected
+
+
+@pytest.mark.parametrize(
+    ("variable", "spans", "measures"),
+    [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", True, True),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", True, False),
+        ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", False, True),
+        ("UNRELATED", False, False),
+    ],
+)
+def test_only_configured_signals_are_sent(
+    monkeypatch: pytest.MonkeyPatch, variable: str, spans: bool, measures: bool
+) -> None:
+    """只配置链路地址时不发送指标，反之亦然；否则会不断向默认的本机地址发送并失败。"""
+    created = []
+    for name in ("OTLPSpanExporter", "OTLPMetricExporter"):
+        real = getattr(observability, name)
+
+        def create(name: str = name, real: Any = real) -> Any:
+            """记录创建了哪个发送者。"""
+            created.append(name)
+            return real()
+
+        monkeypatch.setattr(observability, name, create)
+    # 全局配置每个进程只能设置一次，这里只看创建了哪些发送者。
+    monkeypatch.setattr("opentelemetry.trace.set_tracer_provider", id)
+    monkeypatch.setattr("opentelemetry.metrics.set_meter_provider", id)
+    monkeypatch.setenv(variable, "http://127.0.0.1:9")
+    observability.configure_export("probe", "1")
+    expected = [("OTLPSpanExporter", spans), ("OTLPMetricExporter", measures)]
+    assert created == [name for name, wanted in expected if wanted]
+
+
+def test_one_request_makes_one_trace(dsn: Callable[[str], str], observed: Observed) -> None:
+    """一次请求只产生一条链路。FastAPI 自带的链路默认开启，会另外多出一条没有步骤的。"""
+
+    async def scenario() -> None:
+        """访问一次存活检查。"""
+        async with Notices().stack(dsn) as stack:
+            before = observed.count()
+            assert (await stack.client("alice").get("/healthz")).status_code == 200
+            assert observed.count() == before + 1
+
+    asyncio.run(scenario())
 
 
 def test_unreachable_backend_does_not_affect_requests() -> None:

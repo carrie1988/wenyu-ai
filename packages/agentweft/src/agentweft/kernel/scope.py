@@ -34,7 +34,7 @@ from agentweft.kernel.publishing import BUSINESS_KINDS, Publisher
 from agentweft.kernel.services import Services
 from agentweft.kernel.skills import load_skill
 from agentweft.kernel.steps import ObservedStep
-from agentweft.kernel.telemetry import Operation
+from agentweft.kernel.telemetry import Operation, current_trace_parent, trace_id
 from agentweft.kernel.tools import Caller
 from agentweft.storage.runs import Lease
 
@@ -99,6 +99,11 @@ class RunScope:
     def run_id(self) -> UUID | None:
         """长任务编号；短请求为 None。"""
         return self.caller.run_id
+
+    @property
+    def trace_id(self) -> str | None:
+        """链路编号；没有链路时为 None。"""
+        return trace_id(current_trace_parent())
 
     def carried(self) -> dict[str, Any]:
         """导出需要跨执行保存的数据。

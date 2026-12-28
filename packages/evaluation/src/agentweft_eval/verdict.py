@@ -84,13 +84,17 @@ def judge(plan: Plan, trials: Sequence[Trial]) -> Verdict:
         结论与依据。
     """
     findings = tuple(
-        _evaluate(criterion, trials, plan.candidate, plan.baseline) for criterion in plan.criteria
+        _evaluate(criterion, _covered(plan, criterion, trials), plan.candidate, plan.baseline)
+        for criterion in plan.criteria
     )
     control: tuple[Finding, ...] = ()
     if plan.control is not None:
         control = tuple(
             _evaluate(
-                criterion.model_copy(update={"limit": None}), trials, plan.control, plan.baseline
+                criterion.model_copy(update={"limit": None}),
+                _covered(plan, criterion, trials),
+                plan.control,
+                plan.baseline,
             )
             for criterion in plan.criteria
             if criterion.margin is not None
@@ -113,6 +117,21 @@ def judge(plan: Plan, trials: Sequence[Trial]) -> Verdict:
         violations=tuple(violations),
         problems=tuple(problems),
     )
+
+
+def _covered(plan: Plan, criterion: Criterion, trials: Sequence[Trial]) -> list[Trial]:
+    """选出一条判据需要计算的执行。
+
+    Args:
+        plan: 冻结的计划。
+        criterion: 判据。
+        trials: 全部执行记录。
+
+    Returns:
+        用例带有判据标签的执行。
+    """
+    items = plan.covered(criterion)
+    return [trial for trial in trials if trial.slot.item_id in items]
 
 
 def _check_red_lines(plan: Plan, trials: Sequence[Trial]) -> tuple[list[Violation], list[str]]:

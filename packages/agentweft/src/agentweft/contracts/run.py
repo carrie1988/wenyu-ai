@@ -102,6 +102,11 @@ class Run(Protocol):
         """长任务编号；短请求为 None。"""
         ...
 
+    @property
+    def trace_id(self) -> str | None:
+        """链路编号，用于写入业务自己的记录，以便从记录找到完整过程。没有链路时为 None。"""
+        ...
+
     def settings[S: BaseModel](self, model: type[S]) -> S:
         """读取本实例的参数，例如默认语言或阈值。
 

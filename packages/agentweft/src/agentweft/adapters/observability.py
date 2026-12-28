@@ -31,12 +31,6 @@ _QUEUE_SIZE = 4096
 _BATCH_SIZE = 32
 # 退出前发送剩余数据的时限，单位秒。必须明显小于容器平台的停机宽限期。
 _FINISH_S = 5.0
-# 任何一个存在即表示已配置接收端。
-_ENDPOINTS = (
-    "OTEL_EXPORTER_OTLP_ENDPOINT",
-    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-)
 
 
 class JsonFormatter(logging.Formatter):
@@ -103,7 +97,7 @@ def configure_export(
     """开始记录链路与指标。
 
     地址与认证使用 OpenTelemetry 的标准环境变量，例如 `OTEL_EXPORTER_OTLP_ENDPOINT`。
-    没有配置地址时只生成链路编号供日志关联，不发送数据。
+    链路与指标分别判断，没有配置地址的一项不发送；链路编号始终生成，供日志关联。
     调用方已经采样的链路始终保留，保证一条链路不会只剩一半。
 
     Args:
@@ -118,9 +112,10 @@ def configure_export(
     """
     # LangChain 自带的上报会把提示词与业务正文发往外部，无论环境变量如何设置都关闭。
     langsmith.configure(enabled=False)
-    if any(os.environ.get(name) for name in _ENDPOINTS):
-        spans = spans or OTLPSpanExporter()
-        measures = measures or PeriodicExportingMetricReader(OTLPMetricExporter())
+    if spans is None and _has_receiver("TRACES"):
+        spans = OTLPSpanExporter()
+    if measures is None and _has_receiver("METRICS"):
+        measures = PeriodicExportingMetricReader(OTLPMetricExporter())
     resource = Resource.create({"service.name": service, "service.version": version})
     tracing = TracerProvider(
         resource=resource,
@@ -138,6 +133,19 @@ def configure_export(
     metrics.set_meter_provider(metering)
 
     return lambda: _finish(tracing.shutdown, metering.shutdown)
+
+
+def _has_receiver(signal: str) -> bool:
+    """判断一类数据是否配置了接收地址。没有配置时，发送者会使用默认的本机地址并不断失败。
+
+    Args:
+        signal: `TRACES` 或 `METRICS`。
+
+    Returns:
+        配置了共用地址，或这一类专用的地址。
+    """
+    names = ("OTEL_EXPORTER_OTLP_ENDPOINT", f"OTEL_EXPORTER_OTLP_{signal}_ENDPOINT")
+    return any(os.environ.get(name) for name in names)
 
 
 def _finish(*jobs: Callable[[], None]) -> None:

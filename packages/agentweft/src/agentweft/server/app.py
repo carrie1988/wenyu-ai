@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from fastapi.telemetry import TelemetryConfig
 
 from agentweft.contracts import AgentWeftError
 from agentweft.kernel.services import Platform, assemble
@@ -17,6 +18,14 @@ from agentweft.server.protocol import TraceMiddleware, on_agentweft_error, on_in
 from agentweft.storage.actions import ApprovalStore
 from agentweft.storage.database import Database
 from agentweft.storage.errors import DatabaseUnavailableError
+
+# 链路与指标由框架的中间件产生。FastAPI 自带的默认开启，每个请求会另外多出一条没有步骤的链路。
+_NO_TELEMETRY: TelemetryConfig = {
+    "tracing": False,
+    "metrics": False,
+    "logs": False,
+    "operation_spans": False,
+}
 
 
 def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> FastAPI:
@@ -44,7 +53,12 @@ def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> Fa
         finally:
             await database.close()
 
-    app = FastAPI(title="AgentWeft", version=platform.catalog.version, lifespan=lifespan)
+    app = FastAPI(
+        title="AgentWeft",
+        version=platform.catalog.version,
+        lifespan=lifespan,
+        telemetry=_NO_TELEMETRY,
+    )
     app.state.backend = backend
     app.add_middleware(TraceMiddleware, telemetry=services.telemetry)
     app.add_exception_handler(AgentWeftError, on_agentweft_error)

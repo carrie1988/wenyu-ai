@@ -64,6 +64,17 @@ class Observed:
         ]
         return sorted(found, key=lambda span: span.start_time or 0)
 
+    def count(self) -> int:
+        """统计到目前为止结束的片段。
+
+        Returns:
+            片段数。
+        """
+        provider = trace.get_tracer_provider()
+        assert isinstance(provider, TracerProvider)
+        provider.force_flush()
+        return len(self._spans.get_finished_spans())
+
     @property
     def largest_batch(self) -> int:
         """到目前为止一次发送的最多片段数。"""

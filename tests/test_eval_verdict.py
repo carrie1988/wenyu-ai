@@ -7,7 +7,17 @@ from typing import Any
 import numpy as np
 import pytest
 
-from agentweft_eval import Answer, Criterion, Metric, Response, RuleGrader, SetGrader, Unreachable
+from agentweft_eval import (
+    Answer,
+    Criterion,
+    EvaluationError,
+    Metric,
+    Response,
+    RuleGrader,
+    SetGrader,
+    Unreachable,
+)
+from agentweft_eval.rendering import render
 from agentweft_eval.report import Report
 from agentweft_eval.statistics import bounded_mean_limits, resampled_limits
 from agentweft_eval.verdict import Decision
@@ -126,6 +136,28 @@ def test_absolute_level_without_a_previous_version(tmp_path: Path) -> None:
         assert report.verdict.decision is expected
 
 
+def test_criterion_can_cover_only_some_cases(tmp_path: Path) -> None:
+    """判据可以只看带有某个标签的用例，其余用例没有判定也不影响它；标签写错时不能冻结。"""
+    path = dataset(tmp_path, 150, {number: "answerable" for number in range(100)})
+    partial = RuleGrader("correct", "1", lambda case, _: True if case.labels else None)
+    criterion = Criterion(
+        name="correct",
+        metric=Metric.PASS_RATE,
+        grader_id="correct",
+        margin=0.05,
+        label="answerable",
+    )
+    options: dict[str, Any] = {"graders": (partial,), "criteria": (criterion,)}
+    report = asyncio.run(evaluate(suite(path, right, **options), tmp_path / "evidence"))
+    assert report.verdict.decision is PASS
+    assert report.verdict.findings[0].items == 100
+    assert "correct（仅 answerable）" in render(report)
+
+    wrong_label = criterion.model_copy(update={"label": "answerabel"})
+    with pytest.raises(EvaluationError, match="answerabel"):
+        suite(path, right, **{**options, "criteria": (wrong_label,)}).plan()
+
+
 def test_scores_count_failures_as_zero(tmp_path: Path) -> None:
     """按分数比较时，新版本报错的执行按 0 分计。"""
     recall = SetGrader("found", "1", "output.value")
@@ -162,6 +194,14 @@ def test_quantiles_need_enough_samples(tmp_path: Path) -> None:
         directory.mkdir()
         report = judged(directory, 50, right, criteria=(latency,), attempts=attempts)
         assert report.verdict.decision is expected
+
+
+def test_large_numbers_are_written_in_full(tmp_path: Path) -> None:
+    """耗时上限等较大的数值写出整数，不用科学计数法。"""
+    latency = Criterion(name="p95", metric=Metric.LATENCY_MS, quantile=0.95, limit=45_678)
+    report = render(judged(tmp_path, 100, right, criteria=(latency,)))
+    assert "| 45678 |" in report
+    assert "e+" not in report
 
 
 def test_perfect_results_never_give_a_zero_width_interval() -> None:

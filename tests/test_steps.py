@@ -25,7 +25,6 @@ from agentweft.contracts import (
 from agentweft.kernel.catalog import Catalog
 from agentweft.kernel.publication import InstanceEntry
 from agentweft.kernel.services import Platform
-from agentweft.kernel.telemetry import current_trace_parent, trace_id
 from agentweft.testing import Bench, Outcome, ScriptedModel, Users, call_tool
 from tests.small import Text, application
 from tests.telemetry import Observed
@@ -63,7 +62,7 @@ async def ask(handler: Any, *replies: Any, **config: Any) -> tuple[Outcome, str]
 
     async def noted(run: Run, data: Text) -> Text:
         """记下链路编号后执行。"""
-        numbers.append(trace_id(current_trace_parent()))
+        numbers.append(run.trace_id)
         result: Text = await handler(run, data)
         return result
 
@@ -183,10 +182,12 @@ def test_a_finished_step_can_be_reported_afterwards(observed: Observed) -> None:
 
 def test_a_failed_step_keeps_the_error_code(observed: Observed) -> None:
     """阶段中的错误原样抛出，链路只记录错误码，不记录说明。"""
+    # 指标在进程内累计，名称不能与其他测试相同。
+    name = "failing-step"
 
     async def handler(run: Run, data: Text) -> Text:
         """在阶段中失败。"""
-        with run.step("broken"):
+        with run.step(name):
             raise AgentWeftError(ErrorCode.UPSTREAM_TIMEOUT, "正文", phase=Phase.UPSTREAM)
 
     with pytest.raises(AgentWeftError, match="正文"):
@@ -194,7 +195,7 @@ def test_a_failed_step_keeps_the_error_code(observed: Observed) -> None:
     outcomes = {
         label["outcome"]
         for label, _ in observed.points("agentweft.operation.duration")
-        if label["name"] == "broken"
+        if label["name"] == name
     }
     assert outcomes == {"upstream_timeout"}
 
