@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from argparse import Namespace
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
@@ -13,6 +14,7 @@ import httpx2
 import pytest
 
 from agentweft_eval import Case, Criterion, EvaluationError, Metric, Response, RuleGrader
+from agentweft_eval import __main__ as command_line
 from agentweft_eval.evidence import Evidence
 from agentweft_eval.files import read_model, write_model
 from agentweft_eval.langfuse import publish_scores
@@ -288,6 +290,17 @@ def test_scores_are_written_to_the_traces(tmp_path: Path) -> None:
 def test_evaluation_installs_what_it_imports() -> None:
     """评测包导入框架的运行内核，必须声明对应的依赖，否则单独安装后无法使用。"""
     assert "agentweft[runtime]" in (metadata.requires("AgentWeft-Eval") or ())
+
+
+def test_freezing_names_criteria_that_cannot_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """用例太少时，冻结命令指出不可能通过的判据，但不阻止冻结。"""
+    declared = suite(dataset(tmp_path, 30), right, right)
+    monkeypatch.setattr(command_line, "load_suite", lambda _: declared)
+    arguments = Namespace(command="freeze", suite="a:b", directory=tmp_path / "e")
+    assert command_line.execute(arguments) == 0
+    assert "判据 correct 的用例太少" in capsys.readouterr().out
 
 
 def test_command_line_exit_codes(tmp_path: Path) -> None:

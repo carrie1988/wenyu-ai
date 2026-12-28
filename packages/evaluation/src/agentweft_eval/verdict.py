@@ -119,6 +119,24 @@ def judge(plan: Plan, trials: Sequence[Trial]) -> Verdict:
     )
 
 
+def undecidable(plan: Plan) -> tuple[Finding, ...]:
+    """找出用例太少的判据：各版本完全一致且全部满分时，仍然不能通过。
+
+    Args:
+        plan: 评测计划，不需要执行记录。
+
+    Returns:
+        这些判据在上述情况下的结果。
+    """
+    arms = 1 if plan.baseline is None else 2
+    findings = (
+        # 满分为 1；耗时与令牌同样取 1，低于任何实际的要求。
+        _assess(criterion, [np.ones((len(plan.covered(criterion)), plan.attempts))] * arms)
+        for criterion in plan.criteria
+    )
+    return tuple(finding for finding in findings if finding.decision is not Decision.PASS)
+
+
 def _covered(plan: Plan, criterion: Criterion, trials: Sequence[Trial]) -> list[Trial]:
     """选出一条判据需要计算的执行。
 
@@ -178,6 +196,19 @@ def _evaluate(
     unknown = sum(int(np.isnan(table).sum()) for table in tables)
     if unknown:
         return _undecided(criterion, f"{unknown} 次执行没有有效取值")
+    return _assess(criterion, tables)
+
+
+def _assess(criterion: Criterion, tables: Sequence[Values]) -> Finding:
+    """样本足够时与要求比较。
+
+    Args:
+        criterion: 判据。
+        tables: 新版本，以及可选的基线；没有缺失值。
+
+    Returns:
+        判据结果。
+    """
     items, attempts = tables[0].shape
     if items < MIN_ITEMS:
         return _undecided(criterion, f"用例少于 {MIN_ITEMS} 个")

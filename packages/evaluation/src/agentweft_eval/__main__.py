@@ -33,7 +33,7 @@ from agentweft_eval.rendering import render
 from agentweft_eval.report import Report, consistency, grade
 from agentweft_eval.runner import run
 from agentweft_eval.suite import Suite
-from agentweft_eval.verdict import Decision
+from agentweft_eval.verdict import Decision, undecidable
 
 # 各结论的退出码，供持续集成判断。
 EXIT_CODES = {Decision.PASS: 0, Decision.FAIL: 1, Decision.INCONCLUSIVE: 2}
@@ -123,6 +123,8 @@ def execute(arguments: argparse.Namespace) -> int:
             plan = load_suite(arguments.suite).plan()
             evidence.freeze(plan)
             print(f"已冻结 {plan.digest}，共 {len(plan.slots())} 次执行")
+            for finding in undecidable(plan):
+                print(f"注意：判据 {finding.criterion} 的用例太少，新旧完全一致也不能通过")
         case "run":
             count = asyncio.run(run(load_suite(arguments.suite), evidence))
             print(f"本次执行 {count} 次")

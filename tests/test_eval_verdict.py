@@ -20,7 +20,7 @@ from agentweft_eval import (
 from agentweft_eval.rendering import render
 from agentweft_eval.report import Report
 from agentweft_eval.statistics import bounded_mean_limits, resampled_limits
-from agentweft_eval.verdict import Decision
+from agentweft_eval.verdict import Decision, undecidable
 from tests.evaluation import CORRECT, dataset, evaluate, right, suite, wrong, wrong_for
 
 # 三种结论的简称。
@@ -194,6 +194,35 @@ def test_quantiles_need_enough_samples(tmp_path: Path) -> None:
         directory.mkdir()
         report = judged(directory, 50, right, criteria=(latency,), attempts=attempts)
         assert report.verdict.decision is expected
+
+
+@pytest.mark.parametrize(
+    ("count", "requirement", "possible"),
+    [
+        # 允许差值 0.02 至少需要 149 个用例。
+        (77, {"margin": 0.02}, False),
+        (160, {"margin": 0.02}, True),
+        (77, {"margin": 0.05}, True),
+        # 全部通过时，77 个用例的下界约为 0.96。
+        (77, {"limit": 0.97}, False),
+        (77, {"limit": 0.95}, True),
+        (10, {"margin": 0.5}, False),
+    ],
+)
+def test_too_few_cases_are_known_before_running(
+    tmp_path: Path, count: int, requirement: Any, possible: bool
+) -> None:
+    """用例太少、不可能通过的判据，在执行之前就能列出。"""
+    accuracy = Criterion(
+        name="accuracy", metric=Metric.PASS_RATE, grader_id="correct", **requirement
+    )
+    latency = Criterion(name="p95", metric=Metric.LATENCY_MS, quantile=0.95, limit=1000)
+    declared = suite(
+        dataset(tmp_path, count), right, right, criteria=(accuracy, latency), attempts=12
+    )
+    found = [finding.criterion for finding in undecidable(declared.plan())]
+    assert ("accuracy" not in found) is possible
+    assert ("p95" in found) is (count < 20)
 
 
 def test_large_numbers_are_written_in_full(tmp_path: Path) -> None:
