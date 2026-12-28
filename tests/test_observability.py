@@ -12,12 +12,14 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from opentelemetry import trace
 
 from agentweft.__main__ import update_health
 from agentweft.adapters.observability import HealthGauges, JsonFormatter
 from agentweft.adapters.redaction import Redactor
 from agentweft.contracts import AgentWeftError
 from agentweft.kernel.logcontext import bind_log_context
+from agentweft.kernel.telemetry import Telemetry
 from agentweft.kernel.upkeep import background, repeat
 from agentweft.storage.database import Database
 from tests.notices import Notices, publish
@@ -115,6 +117,18 @@ def test_metrics_separate_outcomes_without_identifiers(observed: Observed) -> No
     assert all(item.keys() == {"operation", "name", "outcome"} for item in labels)
     directions = {label["direction"] for label, _ in observed.points("agentweft.model.tokens")}
     assert directions == {"input", "output"}
+
+
+def test_spans_are_sent_in_small_batches(observed: Observed) -> None:
+    """一次只编码少量片段：编码期间其他线程不能运行，批量太大会让同时进行的请求明显变慢。"""
+    telemetry = Telemetry()
+    with telemetry.node("batch") as span:
+        for _ in range(500):
+            with telemetry.node("item"):
+                pass
+    number = trace.format_trace_id(span.get_span_context().trace_id)
+    assert len(observed.spans(number)) == 501
+    assert observed.largest_batch <= 32
 
 
 def test_health_snapshot_is_exported(observed: Observed) -> None:

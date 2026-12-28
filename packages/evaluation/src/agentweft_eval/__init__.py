@@ -16,6 +16,7 @@ from agentweft_eval.graders import (
 from agentweft_eval.inprocess import BenchTarget
 from agentweft_eval.openevals_grader import OpenEvalsGrader, judge
 from agentweft_eval.plan import Criterion, GraderSpec, Metric, Slot
+from agentweft_eval.ranking import average_precision, ndcg
 from agentweft_eval.suite import Arm, Suite
 from agentweft_eval.targets import AgentWeftTarget, HttpTarget, Target, Unreachable
 from agentweft_eval.tracing import StepRecorder
@@ -48,8 +49,10 @@ __all__ = [
     "Target",
     "Unreachable",
     "Usage",
+    "average_precision",
     "cites_only",
     "judge",
     "matches",
+    "ndcg",
     "trajectory",
 ]

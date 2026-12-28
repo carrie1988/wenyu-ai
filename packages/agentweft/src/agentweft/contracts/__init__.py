@@ -27,7 +27,7 @@ from agentweft.contracts.ports import (
     ModelRequest,
     ToolCallRequest,
 )
-from agentweft.contracts.run import Message, Run, RunTicket, SkillSnapshot
+from agentweft.contracts.run import Message, Run, RunTicket, SkillSnapshot, Step
 from agentweft.contracts.tool import OutputPolicy, Tool, ToolHandler
 from agentweft.contracts.waits import ActionWait, InputWait, TimerWait, Wait
 
@@ -65,6 +65,7 @@ __all__ = [
     "RunEvent",
     "RunTicket",
     "SkillSnapshot",
+    "Step",
     "TimerWait",
     "Tool",
     "ToolCallRequest",

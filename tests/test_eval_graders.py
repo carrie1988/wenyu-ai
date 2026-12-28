@@ -20,9 +20,11 @@ from agentweft_eval import (
     RecordedGrader,
     SetGrader,
     Step,
+    average_precision,
     cites_only,
     judge,
     matches,
+    ndcg,
     trajectory,
 )
 from examples.notices.contracts import PUBLISH, SEARCH
@@ -216,6 +218,37 @@ def test_numeric_scores_pass_at_a_threshold() -> None:
             "score": 0.5,
             "passed": passed,
         }
+
+
+@pytest.mark.parametrize(
+    ("wanted", "found", "gain", "precision"),
+    [
+        (["a", "b"], ["a", "b", "x"], 1.0, 1.0),
+        (["a", "b"], ["x", "a", "b"], 0.6934, 0.5833),
+        (["a"], ["x", "a"], 0.6309, 0.5),
+        (["a"], ["x", "y", "z", "a"], 0.0, 0.0),
+        (["a"], [], 0.0, 0.0),
+        (["a", "b"], ["a", "a", "b"], 1.0, 1.0),
+        (["a", "b", "c", "d"], ["a", "b", "c"], 1.0, 1.0),
+    ],
+)
+def test_ranking_quality(wanted: Any, found: Any, gain: float, precision: float) -> None:
+    """只看前 3 个：靠前的命中分数更高，重复返回不重复计分。"""
+    for measure, expected in ((ndcg, gain), (average_precision, precision)):
+        grader = OpenEvalsGrader("ranking", "1", measure("found.ids", at=3), threshold=0.6)
+        label = {"output": {"found": {"ids": wanted}}}
+        result = scores(grader, Answer(output={"found": {"ids": found}}), label)
+        assert result == {"score": pytest.approx(expected, abs=1e-4), "passed": expected >= 0.6}
+
+
+def test_ranking_needs_labels_and_a_list() -> None:
+    """标注缺失或为空时无法衡量，指出原因；回答中没有列表按没有返回计算。"""
+    grader = OpenEvalsGrader("ranking", "1", ndcg("ids", at=3))
+    assert scores(grader, Answer(output={"ids": ["a"]})) == {}
+    assert scores(grader, Answer(output={}), {"output": {"ids": ["a"]}})["score"] == 0
+    for label in ('{"ids": []}', "{}"):
+        with pytest.raises(EvaluationError):
+            scores(grader, Answer(output={"ids": ["a"]}), {"output": json.loads(label)})
 
 
 class JudgeService:

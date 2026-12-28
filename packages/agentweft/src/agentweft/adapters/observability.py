@@ -26,6 +26,9 @@ from agentweft.kernel.telemetry import current_trace_parent, trace_id
 
 # 链路发送队列的上限。队列满时丢弃新的片段，不阻塞业务。
 _QUEUE_SIZE = 4096
+# 每次发送的片段数。编码期间占用解释器，批量越大，同时进行的请求停顿越久；
+# 使用默认的 512 时，实测透传请求的 P99 多约 2 ms，多线程应用多约 10 ms。
+_BATCH_SIZE = 32
 # 退出前发送剩余数据的时限，单位秒。必须明显小于容器平台的停机宽限期。
 _FINISH_S = 5.0
 # 任何一个存在即表示已配置接收端。
@@ -125,7 +128,9 @@ def configure_export(
         shutdown_on_exit=False,
     )
     if spans:
-        tracing.add_span_processor(BatchSpanProcessor(spans, max_queue_size=_QUEUE_SIZE))
+        tracing.add_span_processor(
+            BatchSpanProcessor(spans, max_queue_size=_QUEUE_SIZE, max_export_batch_size=_BATCH_SIZE)
+        )
     metering = MeterProvider(
         resource=resource, metric_readers=[measures] if measures else [], shutdown_on_exit=False
     )

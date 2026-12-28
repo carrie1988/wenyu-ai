@@ -246,4 +246,4 @@ class HttpTarget:
             output, usage = self.decode(reply.json())
         except ValueError, LookupError, TypeError:
             return Response("system_error", Answer(error={"code": "invalid_response"}))
-        return Response("completed", Answer(output=output), usage)
+        return Response("completed", Answer(output=output), usage, reply.headers.get("X-Trace-Id"))

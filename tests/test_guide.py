@@ -50,6 +50,6 @@ def test_guide_application_runs_as_written(tmp_path: Path) -> None:
         path.parent.mkdir(exist_ok=True)
         path.write_text(text, "utf-8")
     check = ("agentweft", "check", "library.platform:platform", "library/instances.toml")
-    assert _run(tmp_path, *check) == (0, "3 个应用实例的绑定完整\n")
+    assert _run(tmp_path, *check) == (0, "4 个应用实例的绑定完整\n")
     code, output = _run(tmp_path, "pytest")
-    assert (code, "3 passed" in output) == (0, True), output
+    assert (code, "4 passed" in output) == (0, True), output

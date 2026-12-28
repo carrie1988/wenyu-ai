@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from opentelemetry.trace import Span
 from pydantic import BaseModel, JsonValue, ValidationError
@@ -89,7 +89,10 @@ class ModelCalls:
             AgentWeftError: 预算用尽、并发已满或模型失败。
         """
         source, request = self._prepare(caller, prompt)
-        with self.telemetry.span(Operation.MODEL, request.model, _attributes(prompt)) as span:
+        observed = self.telemetry.span(
+            Operation.MODEL, request.model, _attributes(caller, request, prompt.role)
+        )
+        with observed as span:
             async with self.gates.enter(f"model:{source.ref}", source.max_concurrency):
                 try:
                     async with asyncio.timeout(request.timeout_s):
@@ -119,9 +122,13 @@ class ModelCalls:
         """
         source, request = self._prepare(caller, prompt)
         last: ModelReply | None = None
+        text = ""
         # 生成器会把控制权交还调用方，因此链路片段不能设为当前片段。
         observed = self.telemetry.span(
-            Operation.MODEL, request.model, _attributes(prompt), nested=False
+            Operation.MODEL,
+            request.model,
+            _attributes(caller, request, prompt.role),
+            nested=False,
         )
         gate = self.gates.enter(f"model:{source.ref}", source.max_concurrency)
         with observed as span:
@@ -130,9 +137,10 @@ class ModelCalls:
                     # 用量在最后一段。先记为“没有报告”，中途失败或调用方提前结束时才不会漏记。
                     caller.meter.unreported_calls += last is None
                     last = piece
+                    text += piece.text
                     yield piece
             caller.meter.unreported_calls -= last is not None
-            self._record(caller, request.model, last or ModelReply(), span)
+            self._record(caller, request.model, replace(last or ModelReply(), text=text), span)
 
     async def generate[Out: BaseModel](
         self, caller: Caller, prompt: Prompt, output: type[Out]
@@ -204,19 +212,18 @@ class ModelCalls:
         )
 
     def _record(self, caller: Caller, model: str, reply: ModelReply, span: Span) -> None:
-        """累计用量。
+        """累计用量，并在允许时记录回复内容。
 
         Args:
             caller: 调用方。
             model: 模型名。
-            reply: 带有用量的回复。
+            reply: 完整回复，带有用量。
             span: 本次调用的链路片段。
         """
         caller.meter.count_tokens(reply.input_tokens, reply.output_tokens)
-        self.telemetry.count_tokens(model, reply.input_tokens, reply.output_tokens)
-        for name, value in (("input", reply.input_tokens), ("output", reply.output_tokens)):
-            if value is not None:
-                span.set_attribute(f"gen_ai.usage.{name}_tokens", value)
+        self.telemetry.count_tokens(span, model, reply.input_tokens, reply.output_tokens)
+        # 只要求调用工具时没有文字。
+        span.set_attributes(caller.content(output=reply.text or reply.tool_calls))
 
 
 async def _next_piece(
@@ -248,19 +255,23 @@ async def _next_piece(
         raise failure from error
 
 
-def _attributes(prompt: Prompt) -> dict[str, str | int]:
+def _attributes(caller: Caller, request: ModelRequest, role: ModelRole) -> dict[str, str | int]:
     """生成链路属性，遵循 OpenTelemetry 的生成式 AI 语义约定。
 
     Args:
-        prompt: 调用内容。
+        caller: 调用方。
+        request: 本次请求。
+        role: 模型角色。
 
     Returns:
-        不含提示词的属性。
+        链路属性，只有应用实例允许时才含有提示词。
     """
     return {
         "gen_ai.operation.name": "chat",
-        "gen_ai.request.max_tokens": prompt.role.max_output_tokens,
-        "agentweft.model.role": prompt.role.name,
+        "gen_ai.request.model": request.model,
+        "gen_ai.request.max_tokens": request.max_output_tokens,
+        "agentweft.model.role": role.name,
+        **caller.content(input=request.messages),
     }
 
 

@@ -53,6 +53,9 @@ def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> Fa
         app.include_router(module.router)
     app.add_api_route("/healthz", alive, methods=["GET"], tags=["运行"])
     app.add_api_route("/readyz", ready, methods=["GET"], tags=["运行"])
+    # 路径相同时先登记的生效，因此附加的路由放在最后，不能替换框架接口。
+    for router in platform.routers:
+        app.include_router(router)
     for route in app.routes:
         if isinstance(route, APIRoute):
             # 接口文档只保留面向调用方的说明，去掉函数参数部分。

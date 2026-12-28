@@ -1,6 +1,9 @@
 """一个进程内共用的全部内核对象。"""
 
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
+from typing import Any
 
 from agentweft.contracts import AccessPolicy, IdentityProvider
 from agentweft.kernel.access import Access
@@ -20,6 +23,9 @@ from agentweft.storage.runs import RunStore, RunViews
 from agentweft.storage.sessions import SessionStore, SkillStore
 from agentweft.storage.signals import Signals
 
+# 创建一个上下文管理器：进入时装载数据、建立连接，退出时释放。
+type Resources = Callable[[], AbstractAsyncContextManager[Any]]
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Platform:
@@ -32,6 +38,9 @@ class Platform:
         replicas: 会调用下游的进程总数上限，用来分配全局并发，必须与自动扩容上限一致。
         environment: 写动作的目标环境，执行器只处理这一环境的动作。
         secrets: 本进程持有的凭据值，只用于在日志中遮盖。
+        resources: 业务代码需要提前准备的资源，例如内存索引与连接池。接口、Worker 与执行器在
+            开始工作前各进入一次，失败时进程退出；`check` 与 `publish` 命令不会进入。
+        routers: 附加的 FastAPI 路由，用于保留已有接口的路径与格式。与框架接口重名时不生效。
     """
 
     catalog: Catalog
@@ -40,6 +49,8 @@ class Platform:
     replicas: int = 1
     environment: str = "simulator"
     secrets: tuple[str, ...] = field(default=(), repr=False)
+    resources: Resources = nullcontext
+    routers: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         """检查并发上限能分给每个进程。
@@ -80,6 +91,7 @@ class Services:
         sessions: 会话。
         skills: 个人 Skill。
         signals: 数据库通知。
+        resources: 业务代码需要提前准备的资源。
         checkpoints: 流程检查点所在的数据库；不执行长任务的进程为 None。
     """
 
@@ -97,6 +109,7 @@ class Services:
     sessions: SessionStore
     skills: SkillStore
     signals: Signals
+    resources: Resources
     checkpoints: Database | None = None
 
 
@@ -131,5 +144,6 @@ def assemble(
         sessions=SessionStore(database),
         skills=SkillStore(database),
         signals=signals,
+        resources=platform.resources,
         checkpoints=checkpoints,
     )

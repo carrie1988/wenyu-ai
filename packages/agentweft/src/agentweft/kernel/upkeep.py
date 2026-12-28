@@ -54,7 +54,7 @@ async def repeat(name: str, work: Callable[[], Awaitable[object]], interval_s: f
 
 @asynccontextmanager
 async def upkeep(services: Services) -> AsyncIterator[None]:
-    """加载应用实例并保持后台工作运行。
+    """准备业务资源、加载应用实例，并保持后台工作运行。
 
     有问题的实例只影响自己，其余实例照常服务。发布前应使用 `check` 命令检查全部实例。
     刷新失败时继续使用旧配置。
@@ -71,9 +71,10 @@ async def upkeep(services: Services) -> AsyncIterator[None]:
         for problem in await services.directory.refresh():
             _log.error("应用实例配置有问题: %s", problem)
 
-    await refresh()
-    async with (
-        background(repeat("刷新应用实例", refresh, services.directory.refresh_s)),
-        background(services.signals.run()),
-    ):
-        yield
+    async with services.resources():
+        await refresh()
+        async with (
+            background(repeat("刷新应用实例", refresh, services.directory.refresh_s)),
+            background(services.signals.run()),
+        ):
+            yield
