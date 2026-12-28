@@ -12,19 +12,24 @@ import argparse
 import asyncio
 import importlib
 import json
+import logging
+import math
 import os
 import signal
 import socket
 import sys
-from collections.abc import Callable, Coroutine
+import threading
+from collections.abc import Callable, Coroutine, Sequence
 from functools import partial
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import uvicorn
 
 from agentweft.adapters.checkpoint import CHECKPOINT_SCHEMA, prepare_checkpoints
 from agentweft.adapters.observability import HealthGauges, configure_export, configure_logging
+from agentweft.contracts import Mode
 from agentweft.kernel.errors import ConfigurationError
 from agentweft.kernel.executor import Executor
 from agentweft.kernel.publication import load_instances, publish
@@ -36,6 +41,12 @@ from agentweft.storage.control import ControlStore, read_health
 from agentweft.storage.database import Database
 from agentweft.storage.migrate import migrate
 
+# 框架日志。以命令方式运行时本模块名为 `__main__`，不能用来取得日志。
+_log = logging.getLogger("agentweft")
+# 接口进程退出时至少等待请求完成的秒数。
+_MIN_DRAIN_S = 20
+# 短请求到达时限之后，返回错误并写完日志所需的秒数。
+_SETTLE_S = 5
 # 健康快照的采集周期，单位秒。
 _HEALTH_S = 15.0
 # 删除一批数据的时限，单位秒。首次清理大量历史时明显慢于普通访问。
@@ -93,6 +104,51 @@ def observe(options: argparse.Namespace) -> Callable[[], None]:
     return configure_export(f"agentweft-{options.command}", platform.catalog.version)
 
 
+def drain_s(platform: Platform) -> int:
+    """得出接口进程退出时等待请求完成的时间，使正在执行的短请求都能得到结果。
+
+    Args:
+        platform: 平台对象。
+
+    Returns:
+        秒数。部署平台的终止宽限期必须更长。
+    """
+    limits = [
+        application.budget.wall_s
+        for application in platform.catalog.applications.values()
+        if application.mode is Mode.INLINE
+    ]
+    return max(_MIN_DRAIN_S, math.ceil(max(limits, default=0) + _SETTLE_S))
+
+
+class _Server(uvicorn.Server):
+    """收到停止信号时先通知事件订阅结束。它们可能持续数小时，等不到自行结束。
+
+    Attributes:
+        stopping: 停止信号到达时设置。
+    """
+
+    def __init__(self, config: uvicorn.Config, stopping: threading.Event) -> None:
+        """绑定停止标记。
+
+        Args:
+            config: 服务配置。
+            stopping: 停止标记。
+        """
+        super().__init__(config)
+        self.stopping = stopping
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        """处理停止信号。
+
+        Args:
+            sig: 信号。
+            frame: 被中断的位置。
+        """
+        self.stopping.set()
+        super().handle_exit(sig, frame)
+
+
 def run_api(options: argparse.Namespace) -> None:
     """运行接口进程。
 
@@ -100,13 +156,17 @@ def run_api(options: argparse.Namespace) -> None:
         options: 命令行选项。
     """
     shutdown = observe(options)
-    app = create_app(load_platform(options.platform), dsn())
+    platform = load_platform(options.platform)
+    app = create_app(platform, dsn())
+    drain = drain_s(platform) if options.drain is None else options.drain
+    _log.info("停止时最多等待请求 %d 秒，部署平台的终止宽限期应再长 10 秒以上", drain)
     network = socket.create_server((options.host, options.port), backlog=2048)
     listeners = [network, *([_unix_listener(options.uds)] if options.uds else [])]
+    # uvicorn 停止服务后会重新发出收到的信号。默认的处理方式直接结束进程，下面的 finally 不会执行。
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
-        # 事件订阅可能持续数小时，不能等它们自行结束；客户端会带着序号重新连接。
-        config = uvicorn.Config(app, log_config=None, timeout_graceful_shutdown=options.drain)
-        uvicorn.Server(config).run(sockets=listeners)
+        config = uvicorn.Config(app, log_config=None, timeout_graceful_shutdown=drain)
+        _Server(config, app.state.backend.stopping).run(sockets=listeners)
     finally:
         shutdown()
 
@@ -319,7 +379,9 @@ def _parser() -> argparse.ArgumentParser:
     api.add_argument("--host", default="127.0.0.1", help="监听地址")
     api.add_argument("--port", type=int, default=8080, help="监听端口")
     api.add_argument("--uds", type=Path, default=None, help="同时监听 Unix 套接字")
-    api.add_argument("--drain", type=int, default=20, help="退出时等待请求完成的秒数")
+    api.add_argument(
+        "--drain", type=int, help="退出时等待请求完成的秒数，默认略长于短请求的最长时限"
+    )
     commands.choices["worker"].add_argument("--slots", type=int, default=20, help="同时执行数")
     commands.choices["worker"].add_argument(
         "--drain", type=float, default=30.0, help="退出时等待任务完成的秒数"
@@ -343,13 +405,16 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(arguments: Sequence[str] | None = None) -> int:
     """执行命令。
+
+    Args:
+        arguments: 命令行参数，供平台项目包装自己的启动命令；None 表示读取进程的参数。
 
     Returns:
         退出码。
     """
-    options = _parser().parse_args()
+    options = _parser().parse_args(arguments)
     # 以 `agentweft` 命令启动时，当前目录不在导入路径中。
     sys.path.insert(0, str(Path.cwd()))
     handlers: dict[str, Callable[[argparse.Namespace], Coroutine[Any, Any, None]]] = {

@@ -123,10 +123,14 @@ class KernelTools(AgentMiddleware[Any, Any, Any]):
         Raises:
             GraphBubbleUp: 工具内部停下等待用户。
         """
-        scope = scope_of(self.run)
-        with scope.services.tools.observed(scope.caller, request.tool_call["name"]):
+        scope, call = scope_of(self.run), request.tool_call
+        with scope.services.tools.observed(scope.caller, call["name"]) as span:
+            span.set_attributes(scope.caller.content(input=call["args"]))
             try:
-                return await handler(request)
+                result = await handler(request)
+                shown = result.content if isinstance(result, ToolMessage) else result
+                span.set_attributes(scope.caller.content(output=shown))
+                return result
             except GraphBubbleUp as waiting:
                 pause = waiting
         scope.caller.meter.return_call()

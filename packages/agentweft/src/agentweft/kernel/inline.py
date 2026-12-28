@@ -60,6 +60,8 @@ async def invoke(
     instance = services.directory.find(principal.tenant_id, instance_id)
     application = instance.application
     attributes = {"agentweft.instance": instance_id, "agentweft.tenant": principal.tenant_id}
+    if session_id:
+        attributes["session.id"] = str(session_id)
     with (
         bind_log_context(tenant_id=principal.tenant_id, instance_id=instance_id),
         services.telemetry.span(Operation.INVOKE, application.name, attributes),

@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from fastapi.telemetry import TelemetryConfig
 
 from agentweft.contracts import AgentWeftError
 from agentweft.kernel.services import Platform, assemble
@@ -17,6 +18,14 @@ from agentweft.server.protocol import TraceMiddleware, on_agentweft_error, on_in
 from agentweft.storage.actions import ApprovalStore
 from agentweft.storage.database import Database
 from agentweft.storage.errors import DatabaseUnavailableError
+
+# 链路与指标由框架的中间件产生。FastAPI 自带的默认开启，每个请求会另外多出一条没有步骤的链路。
+_NO_TELEMETRY: TelemetryConfig = {
+    "tracing": False,
+    "metrics": False,
+    "logs": False,
+    "operation_spans": False,
+}
 
 
 def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> FastAPI:
@@ -44,7 +53,12 @@ def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> Fa
         finally:
             await database.close()
 
-    app = FastAPI(title="AgentWeft", version=platform.catalog.version, lifespan=lifespan)
+    app = FastAPI(
+        title="AgentWeft",
+        version=platform.catalog.version,
+        lifespan=lifespan,
+        telemetry=_NO_TELEMETRY,
+    )
     app.state.backend = backend
     app.add_middleware(TraceMiddleware, telemetry=services.telemetry)
     app.add_exception_handler(AgentWeftError, on_agentweft_error)
@@ -53,6 +67,9 @@ def create_app(platform: Platform, dsn: str, *, max_connections: int = 20) -> Fa
         app.include_router(module.router)
     app.add_api_route("/healthz", alive, methods=["GET"], tags=["运行"])
     app.add_api_route("/readyz", ready, methods=["GET"], tags=["运行"])
+    # 路径相同时先登记的生效，因此附加的路由放在最后，不能替换框架接口。
+    for router in platform.routers:
+        app.include_router(router)
     for route in app.routes:
         if isinstance(route, APIRoute):
             # 接口文档只保留面向调用方的说明，去掉函数参数部分。

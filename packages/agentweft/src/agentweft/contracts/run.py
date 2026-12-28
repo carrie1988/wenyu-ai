@@ -1,6 +1,7 @@
 """业务代码在执行期间能使用的全部能力。"""
 
 from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Protocol
 from uuid import UUID
@@ -55,6 +56,39 @@ class RunTicket:
     created: bool
 
 
+class Step(Protocol):
+    """正在记录的业务阶段。名称、耗时与结果码由框架记录，这里补充只有业务代码知道的内容。"""
+
+    def note(self, **facts: str | int | float | bool) -> None:
+        """补充数量、版本等事实。始终写入链路，因此不得包含业务正文。
+
+        Args:
+            facts: 名称与取值，名称原样用作链路属性。
+        """
+        ...
+
+    def content(self, *, input: object = None, output: object = None) -> None:
+        """补充阶段的输入与输出正文。只有应用实例允许记录正文时才写入。
+
+        Args:
+            input: 输入，文字或可以转换成 JSON 的内容；None 表示不记录。
+            output: 输出，规则同上。
+        """
+        ...
+
+    def tokens(self, model: str, input_tokens: int | None, output_tokens: int | None) -> None:
+        """上报一次由业务代码自行完成的模型调用，每次调用使用单独的阶段。
+
+        `generate` 与 `stream` 的用量由框架记录，不得重复上报。
+
+        Args:
+            model: 模型名。
+            input_tokens: 输入令牌；模型服务没有报告时为 None，不得填 0。
+            output_tokens: 输出令牌；规则同上。
+        """
+        ...
+
+
 class Run(Protocol):
     """单次执行的接口。由内核创建并注入，业务代码不得自行构造或跨执行保存。"""
 
@@ -66,6 +100,11 @@ class Run(Protocol):
     @property
     def run_id(self) -> UUID | None:
         """长任务编号；短请求为 None。"""
+        ...
+
+    @property
+    def trace_id(self) -> str | None:
+        """链路编号，用于写入业务自己的记录，以便从记录找到完整过程。没有链路时为 None。"""
         ...
 
     def settings[S: BaseModel](self, model: type[S]) -> S:
@@ -121,6 +160,20 @@ class Run(Protocol):
 
         Returns:
             文字片段的异步迭代器。
+        """
+        ...
+
+    def step(self, name: str, lasted_s: float = 0.0) -> AbstractContextManager[Step]:
+        """标记一个业务阶段，期间的工具与模型调用都归在它之下。可以嵌套，也可以在线程中使用。
+
+        LangGraph 流程的节点由框架自动标记，不需要调用。
+
+        Args:
+            name: 阶段名，取值数量必须有限，不得包含编号。
+            lasted_s: 已经过去的时长，单位秒，用于补记刚刚结束的阶段。
+
+        Returns:
+            上下文管理器，退出时阶段结束。
         """
         ...
 

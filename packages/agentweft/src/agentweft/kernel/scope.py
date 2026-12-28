@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -23,6 +23,7 @@ from agentweft.contracts import (
     RunEvent,
     RunTicket,
     SkillSnapshot,
+    Step,
     Tool,
 )
 from agentweft.kernel.conversation import Conversation
@@ -32,6 +33,8 @@ from agentweft.kernel.proposals import propose, read_receipt
 from agentweft.kernel.publishing import BUSINESS_KINDS, Publisher
 from agentweft.kernel.services import Services
 from agentweft.kernel.skills import load_skill
+from agentweft.kernel.steps import ObservedStep
+from agentweft.kernel.telemetry import Operation, current_trace_parent, trace_id
 from agentweft.kernel.tools import Caller
 from agentweft.storage.runs import Lease
 
@@ -96,6 +99,11 @@ class RunScope:
     def run_id(self) -> UUID | None:
         """长任务编号；短请求为 None。"""
         return self.caller.run_id
+
+    @property
+    def trace_id(self) -> str | None:
+        """链路编号；没有链路时为 None。"""
+        return trace_id(current_trace_parent())
 
     def carried(self) -> dict[str, Any]:
         """导出需要跨执行保存的数据。
@@ -184,6 +192,21 @@ class RunScope:
             async for piece in pieces:
                 if piece.text:
                     yield piece.text
+
+    @contextlib.contextmanager
+    def step(self, name: str, lasted_s: float = 0.0) -> Iterator[Step]:
+        """标记一个业务阶段。只产生链路与指标，不改变工具按节点授权时看到的节点名。
+
+        Args:
+            name: 阶段名。
+            lasted_s: 已经过去的时长，单位秒。
+
+        Yields:
+            正在记录的阶段。
+        """
+        telemetry = self.services.telemetry
+        with telemetry.span(Operation.NODE, name, lasted_s=lasted_s) as span:
+            yield ObservedStep(span, self.caller, telemetry)
 
     async def propose[In: BaseModel, Receipt: BaseModel](
         self, action: Action[In, Receipt], data: In

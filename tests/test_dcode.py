@@ -37,6 +37,7 @@ from agentweft.kernel.publication import InstanceEntry
 from agentweft.kernel.services import Platform
 from agentweft.testing import ScriptedModel, Stack, Users, call_tool
 from tests.small import Dsn, Text, application
+from tests.telemetry import Observed
 
 # 测试使用的模型角色。
 ROLE = ModelRole(name="coder", max_output_tokens=500)
@@ -111,6 +112,7 @@ class Scene:
         running: 传给 `converse_with_dcode` 的参数。
         budget: 任务预算。
         tokens: 模型的上下文长度；None 表示未知。
+        config: 实例配置的附加字段。
     """
 
     def __init__(self, base: Path, *steps: Any) -> None:
@@ -132,6 +134,7 @@ class Scene:
         self.running: dict[str, Any] = {"mode": ApprovalMode.YOLO}
         self.budget = Budget(wall_s=60, tool_calls=20, model_tokens=100_000)
         self.tokens: int | None = None
+        self.config: dict[str, Any] = {}
 
     def write(self, path: str, text: str) -> None:
         """在工作目录中写入文件。
@@ -179,7 +182,9 @@ class Scene:
             catalog.model("primary", self.model)
             catalog.add(application("code", self.handle, models=(ROLE,), budget=self.budget))
             config = {"models": {"coder": {"client": "primary", "model": "scripted"}}}
-            entry = InstanceEntry(tenant="local", id="code", application="code", config=config)
+            entry = InstanceEntry(
+                tenant="local", id="code", application="code", config=config | self.config
+            )
             platform = Platform(catalog=catalog, identity=users, access=users)
             async with Stack.running(platform, [entry], dsn) as stack:
                 run_id = await stack.start("alice", "code", {"text": "做事"})
@@ -380,6 +385,19 @@ def test_subagents_share_the_workplace_budget_and_middleware(
         if text := item.get("text"):
             said[item.get("agent", "")] = said.get(item.get("agent", ""), "") + text
     assert said == {"": "完成", "general-purpose": "子完成"}
+
+
+@pytest.mark.usefixtures("sealed")
+def test_tools_of_the_agent_are_recorded_when_allowed(
+    dsn: Dsn, scene: Callable[..., Scene], observed: Observed
+) -> None:
+    """实例允许记录正文后，dcode 自带工具的参数与结果同样写入链路。"""
+    play = scene(call_tool("execute", command="expr 40 + 2"), "完成")
+    play.config = {"record_content_chars": 1_000}
+    done = play.play(dsn)
+    [span] = [item for item in observed.spans(done["trace_id"]) if item.name == "tool execute"]
+    found = dict(span.attributes or {})
+    assert "expr 40 + 2" in str(found["input.value"]) and "42" in str(found["output.value"])
 
 
 @pytest.mark.usefixtures("sealed")

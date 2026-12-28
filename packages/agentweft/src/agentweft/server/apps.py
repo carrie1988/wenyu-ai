@@ -2,7 +2,7 @@
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -10,11 +10,11 @@ from fastapi import APIRouter, Header
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, JsonValue
 
-from agentweft.contracts import AgentWeftError, EventKind
+from agentweft.contracts import AgentWeftError, EventKind, Principal
 from agentweft.kernel.canonical import to_json
 from agentweft.kernel.inline import Reply, invoke
 from agentweft.kernel.publishing import Forwarder, Payload
-from agentweft.server.backend import CurrentBackend, CurrentUser
+from agentweft.server.backend import Backend, CurrentBackend, CurrentUser
 from agentweft.server.protocol import InputBody, error_body, unexpected_body
 
 router = APIRouter(prefix="/v1/apps/{instance}", tags=["应用"])
@@ -84,12 +84,31 @@ async def stream_app(
     Yields:
         事件；最后一条是成功或失败。
     """
+    async with contextlib.aclosing(stream_events(backend, user, instance, body)) as events:
+        async for kind, payload in events:
+            yield ServerSentEvent(event=kind.value, data=payload)
+
+
+async def stream_events(
+    backend: Backend, user: Principal, instance: str, body: InvokeBody
+) -> AsyncGenerator[tuple[EventKind, Payload]]:
+    """执行短请求并逐条给出事件，提前关闭即中止执行。附加的路由用它转换成已有的流式格式。
+
+    Args:
+        backend: 接口依赖。
+        user: 当前主体。
+        instance: 应用实例编号。
+        body: 请求体。
+
+    Yields:
+        事件类型与内容；最后一条是成功或失败。
+    """
     # 客户端过慢时队列写满，业务代码会等待，不会无限占用内存。
-    queue: asyncio.Queue[ServerSentEvent] = asyncio.Queue(maxsize=100)
+    queue: asyncio.Queue[tuple[EventKind, Payload]] = asyncio.Queue(maxsize=100)
 
     async def forward(kind: EventKind, payload: Payload) -> None:
-        """把业务事件放入队列。"""
-        await queue.put(ServerSentEvent(event=kind.value, data=payload))
+        """把事件放入队列。"""
+        await queue.put((kind, payload))
 
     async def perform() -> None:
         """执行并写入终态事件。"""

@@ -26,6 +26,7 @@ from agentweft.kernel.limits import Gates, Meter
 from agentweft.kernel.telemetry import (
     Operation,
     Telemetry,
+    as_text,
     current_node,
     current_trace_parent,
     log_failure,
@@ -65,6 +66,19 @@ class Caller:
             trace_parent=current_trace_parent(),
             deadline_monotonic_s=time.monotonic() + limit_s,
         )
+
+    def content(self, **sides: object) -> dict[str, str]:
+        """把正文转换成链路属性，名称采用 OpenInference 约定。
+
+        Args:
+            sides: `input` 或 `output` 与其内容；None 表示没有。
+
+        Returns:
+            链路属性；应用实例没有允许记录正文时为空。
+        """
+        limit = self.instance.record_content_chars
+        known = {side: value for side, value in sides.items() if limit and value is not None}
+        return {f"{side}.value": as_text(value, limit) for side, value in known.items()}
 
 
 class ToolCalls:
@@ -109,15 +123,17 @@ class ToolCalls:
         Raises:
             AgentWeftError: 被拒绝、超限或下游失败。
         """
-        with self.telemetry.span(Operation.TOOL, tool.name):
+        observed = self.telemetry.span(Operation.TOOL, tool.name, caller.content(input=data))
+        with observed as span:
             if tool not in caller.instance.application.tools:
                 raise denied(f"应用没有声明工具 {tool.name}")
             self.directory.require_enabled(caller.principal.tenant_id, "tool", tool.name)
             await self.access.require(caller.principal, tool.permission)
             caller.meter.count_call()
             async with self.gates.enter(f"tool:{tool.name}", tool.max_concurrency):
-                result = await _run(caller, tool, data)
-            return _validated(tool.output, result)
+                result = _validated(tool.output, await _run(caller, tool, data))
+            span.set_attributes(caller.content(output=result))
+            return result
 
     @contextmanager
     def observed(self, caller: Caller, name: str) -> Iterator[Span]:

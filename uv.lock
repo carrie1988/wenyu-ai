@@ -85,7 +85,7 @@ name = "agentweft-eval"
 version = "0.1.0"
 source = { editable = "packages/evaluation" }
 dependencies = [
-    { name = "agentweft" },
+    { name = "agentweft", extra = ["runtime"] },
     { name = "httpx2" },
     { name = "langsmith" },
     { name = "numpy" },
@@ -97,7 +97,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentweft", editable = "packages/agentweft" },
+    { name = "agentweft", extras = ["runtime"], editable = "packages/agentweft" },
     { name = "httpx2", specifier = "==2.18.2" },
     { name = "langsmith", specifier = "==0.18.3" },
     { name = "numpy", specifier = ">=2.3,<3" },
