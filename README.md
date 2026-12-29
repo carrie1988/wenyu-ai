@@ -14,6 +14,8 @@
 
 **当前阶段**：框架、评测包、两个示例和本地开发环境已实现并通过自动化测试。尚未在公司环境运行，没有接入真实业务，详见[验收状态](docs/02-验收目标.md)第 8 节。
 
+许可证：[Apache-2.0](LICENSE)。
+
 ## 准备
 
 需要 [uv](https://docs.astral.sh/uv/) 和 [just](https://just.systems/)。Python 3.14 和 PostgreSQL 16 都由 uv 安装，不需要 Docker。
