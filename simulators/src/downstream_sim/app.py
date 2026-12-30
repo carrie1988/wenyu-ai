@@ -1,4 +1,4 @@
-"""下游系统模拟器：一个读接口、一个写接口和一个模型接口，用来开发应用与验证故障处理。
+"""下游系统模拟器：读接口、写接口、模型接口和 MCP 服务各一个，用来开发应用与验证故障处理。
 
 它不模拟任何真实业务，只模拟下游的行为：是否认幂等键、是否能查询结果、以及各种失败方式。
 数据只保存在内存，重启后清空。
@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Header, HTTPException
@@ -15,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from downstream_sim.faults import Fault, FaultPlan, commit_with_fault
+from downstream_sim.rules import create_rules_service
 
 # 幂等键请求头。
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=8)]
@@ -143,13 +145,26 @@ class Pace:
             await asyncio.sleep(self.delay_s)
 
 
-def create_app() -> FastAPI:
+def create_app(host: str = "127.0.0.1") -> FastAPI:
     """创建一个数据独立的模拟器。
+
+    Args:
+        host: 监听地址。为本机地址时，MCP 服务拒绝以其他主机名发来的请求。
 
     Returns:
         已注册全部接口的应用。
     """
-    app = FastAPI(title="下游系统模拟器")
+    rules = create_rules_service()
+    service = rules.streamable_http_app(stateless_http=True, json_response=True, host=host)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        """MCP 服务需要在应用运行期间保持启动。"""
+        async with rules.session_manager.run():
+            yield
+
+    app = FastAPI(title="下游系统模拟器", lifespan=lifespan)
+    app.router.routes.extend(service.routes)
     pace = Pace()
     _add_articles(app, pace)
     _add_records(app, pace)

@@ -74,7 +74,7 @@ $SIM http://sim/_sim/records
 | 服务 | 地址 | 说明 |
 |---|---|---|
 | 接口 | http://127.0.0.1:8720/docs ，或套接字 `.dev/api.sock` | 端口用 `AGENTWEFT_API_PORT` 修改。令牌就是用户名：`alice` 发起，`bob` 审批，`ops` 运维 |
-| 下游模拟器 | http://127.0.0.1:8710/docs ，或套接字 `.dev/downstream.sock` | 文章查询、写入、模型。数据在内存中，重启清空。端口用 `AGENTWEFT_SIM_PORT` 修改 |
+| 下游模拟器 | http://127.0.0.1:8710/docs ，或套接字 `.dev/downstream.sock` | 文章查询、写入、模型，以及路径为 `/mcp` 的 MCP 服务。数据在内存中，重启清空。端口用 `AGENTWEFT_SIM_PORT` 修改 |
 | PostgreSQL 16 | Unix 套接字，目录 `.dev/pg` | 不监听网络端口。账号的权限与线上角色一致 |
 
 ## 目录
@@ -83,7 +83,7 @@ $SIM http://sim/_sim/records
 |---|---|
 | [packages/agentweft](packages/agentweft/src/agentweft) | 框架，含数据库迁移脚本 |
 | [packages/evaluation](packages/evaluation/src/agentweft_eval) | 评测包，只装在评测环境 |
-| [examples/notices](examples/notices) | 公告示例：短请求、长任务、Agent、审批写入、评测 |
+| [examples/notices](examples/notices) | 公告示例：短请求、长任务、Agent、审批写入、Skill、MCP、评测 |
 | [examples/coding](examples/coding) | 编程 Agent 示例，引擎是 dcode |
 | [simulators](simulators/src/downstream_sim) | 下游模拟器，支持故障注入 |
 | [tests](tests) | 测试 |

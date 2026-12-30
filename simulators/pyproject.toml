@@ -2,9 +2,9 @@
 [project]
 name = "downstream-sim"
 version = "0.1.0.dev0"
-description = "业务中立的读、写与模型接口模拟器，支持故障注入"
+description = "业务中立的读、写、模型接口与 MCP 服务模拟器，支持故障注入"
 requires-python = ">=3.14"
-dependencies = ["fastapi==0.168.4", "httpx2==2.18.2", "uvicorn==0.58.0"]
+dependencies = ["fastapi==0.168.4", "httpx2==2.18.2", "mcp==2.4.1", "uvicorn==0.58.0"]
 
 [build-system]
 requires = ["hatchling"]

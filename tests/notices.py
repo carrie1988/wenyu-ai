@@ -16,6 +16,8 @@ from examples.notices.platform import USERS, build_platform
 
 # 示例的实例文件。
 INSTANCES = Path(__file__).resolve().parents[1] / "examples" / "notices" / "instances.toml"
+# 模拟器的地址。MCP 服务会核对请求头中的主机名，因此不能随意填写。
+ADDRESS = "http://127.0.0.1:8710"
 # 一份草稿回复。
 DRAFT = reply_json({"title": "消防演练", "body": "周五下午三点开始。"})
 
@@ -24,6 +26,7 @@ class Notices:
     """一套独立的示例环境。
 
     Attributes:
+        simulator: 下游模拟器。
         downstream: 指向下游模拟器的客户端。
         model: 模型，测试可以随时追加回复。
         users: 用户与权限，测试可以随时修改。
@@ -41,8 +44,9 @@ class Notices:
             always: 回复用完之后一直使用的回复。
             recovery: 写动作的恢复手段。
         """
+        self.simulator = create_app()
         self.downstream = httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=create_app()), base_url="http://downstream"
+            transport=httpx2.ASGITransport(app=self.simulator), base_url=ADDRESS
         )
         self.model = ScriptedModel(*steps, always=always)
         self.users = Users(USERS)

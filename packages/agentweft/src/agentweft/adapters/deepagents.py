@@ -118,7 +118,8 @@ async def run_agent[Out: BaseModel](
 
     Raises:
         AgentWeftError: 被拒绝、预算用尽、步数超限或模型失败。
-        MisuseError: 声明有问题：名称重复，缺少说明，或工具没有 `model_view`。
+        MisuseError: 声明有问题：名称重复，缺少说明，工具没有 `model_view`，或只允许声明的工具时
+            传入了 Skill。
     """
     scope = scope_of(run)
     tickets: list[ActionTicket] = []
@@ -130,6 +131,8 @@ async def run_agent[Out: BaseModel](
         raise MisuseError("工具、写动作或输出模型的名称重复")
     restricted: dict[str, Any] = {}
     if spec.only_declared:
+        if building.get("skills"):
+            raise MisuseError("Skill 的正文由 read_file 读取，不能与 only_declared=True 同时使用")
         restricted = {"harness": _PROFILE, "allowed": declared}
     options: dict[str, Any] = {"checkpointer": False} | building
     agent: Any = create_deep_agent(

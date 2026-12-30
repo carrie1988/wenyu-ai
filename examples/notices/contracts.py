@@ -27,6 +27,26 @@ class Articles(BaseModel):
     items: list[Article]
 
 
+# 规定查询条件。
+class RuleQuery(BaseModel):
+    # 关键词；为空时返回全部。
+    keyword: str = Field(default="", description="规定中的关键词")
+
+
+# 一条管理规定。
+class Rule(BaseModel):
+    # 规定编号，用于引用。
+    id: str
+    # 内容。
+    text: str
+
+
+# 规定查询结果。
+class Rules(BaseModel):
+    # 命中的规定。
+    items: list[Rule]
+
+
 # 一份公告。
 class Notice(BaseModel):
     # 标题。
@@ -51,6 +71,18 @@ SEARCH = Tool(
     model_view=lambda found: found,
     max_concurrency=20,
     description="按关键词查找内部文章",
+)
+
+# 查询公告管理规定，由 MCP 服务提供。
+RULES = Tool(
+    name="rules.search.v1",
+    permission="rules.read",
+    input=RuleQuery,
+    output=Rules,
+    timeout_s=10,
+    model_view=lambda found: found,
+    max_concurrency=10,
+    description="按关键词查找公告管理规定",
 )
 
 # 发布公告。同一标题视为同一意图，不会重复发布；默认需要审批。
