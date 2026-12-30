@@ -8,7 +8,7 @@
 | 想做编程 Agent 或长时间自主 Agent | [编程 Agent 示例](examples/coding/README.md) |
 | 架构与评审 | [总体架构](docs/01-框架方案设计.md)、[验收目标](docs/02-验收目标.md) |
 | 前端与接入方 | [接口与契约](docs/03-接口与契约设计.md)，或运行后打开 http://127.0.0.1:8720/docs |
-| 运维与安全 | [部署、安全与运维](docs/06-部署安全与运维设计.md)、[可观测性](docs/07-可观测性设计.md) |
+| 运维与安全 | [容器化安装部署](docs/10-容器化安装部署方案.md)、[部署、安全与运维设计](docs/06-部署安全与运维设计.md)、[可观测性](docs/07-可观测性设计.md) |
 | 测试与评测 | [评测体系](docs/08-评测体系设计.md) |
 | 框架研发与评审人 | [合入门禁](docs/09-合入门禁.md) |
 
@@ -68,6 +68,7 @@ $SIM http://sim/_sim/records
 | `just gate` | 合入主分支前的全部检查，约 3 分钟，见[合入门禁](docs/09-合入门禁.md) |
 | `just mutation` | 逐个改坏数据库函数的关键逻辑，确认测试能发现 |
 | `just performance` | 与主分支交替测量，确认没有变慢 |
+| `just deploy 节点` | 构建镜像并发布到 k3s 调测节点，见[部署说明](deploy/README.md) |
 
 运行自己的应用：设置环境变量 `AGENTWEFT_PLATFORM` 与 `AGENTWEFT_INSTANCES` 后执行 `just up`。
 
@@ -76,7 +77,7 @@ $SIM http://sim/_sim/records
 | 服务 | 地址 | 说明 |
 |---|---|---|
 | 接口 | http://127.0.0.1:8720/docs ，或套接字 `.dev/api.sock` | 端口用 `AGENTWEFT_API_PORT` 修改。令牌就是用户名：`alice` 发起，`bob` 审批，`ops` 运维 |
-| 下游模拟器 | http://127.0.0.1:8710/docs ，或套接字 `.dev/downstream.sock` | 文章查询、写入、模型。数据在内存中，重启清空。端口用 `AGENTWEFT_SIM_PORT` 修改 |
+| 下游模拟器 | http://127.0.0.1:8710/docs ，或套接字 `.dev/downstream.sock` | 文章查询、写入、模型，以及路径为 `/mcp` 的 MCP 服务。数据在内存中，重启清空。端口用 `AGENTWEFT_SIM_PORT` 修改 |
 | PostgreSQL 16 | Unix 套接字，目录 `.dev/pg` | 不监听网络端口。账号的权限与线上角色一致 |
 
 ## 目录
@@ -85,7 +86,7 @@ $SIM http://sim/_sim/records
 |---|---|
 | [packages/agentweft](packages/agentweft/src/agentweft) | 框架，含数据库迁移脚本 |
 | [packages/evaluation](packages/evaluation/src/agentweft_eval) | 评测包，只装在评测环境 |
-| [examples/notices](examples/notices) | 公告示例：短请求、长任务、Agent、审批写入、评测 |
+| [examples/notices](examples/notices) | 公告示例：短请求、长任务、Agent、审批写入、Skill、MCP、评测 |
 | [examples/coding](examples/coding) | 编程 Agent 示例，引擎是 dcode |
 | [simulators](simulators/src/downstream_sim) | 下游模拟器，支持故障注入 |
 | [tests](tests) | 测试 |

@@ -1,0 +1,32 @@
+# 一个版本的 Worker。每个版本单独一个 Deployment，升级时新旧版本并存，旧任务清空后再删除旧的。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-${VERSION}
+  labels: {app: worker, version: "${VERSION}"}
+spec:
+  replicas: ${WORKER_REPLICAS}
+  selector:
+    matchLabels: {app: worker, version: "${VERSION}"}
+  template:
+    metadata:
+      labels: {app: worker, version: "${VERSION}"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      # 比进程自己的退出等待（最多 30 秒）长 10 秒以上。
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: worker, version: "${VERSION}"}}
+      containers:
+        - name: worker
+          image: "${IMAGE}"
+          args: [worker, "${PLATFORM}"]
+          envFrom: [{configMapRef: {name: agentweft-common}}, {secretRef: {name: agentweft-worker}}]
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

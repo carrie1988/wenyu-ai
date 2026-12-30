@@ -6,6 +6,8 @@
 import os
 
 import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from openai import AsyncOpenAI
 
 from agentweft.adapters.http import HttpTool, send
@@ -25,12 +27,14 @@ from agentweft.kernel.services import Platform
 from agentweft.testing.users import Users
 from examples.notices.ask import ASK
 from examples.notices.assistant import ASSISTANT
-from examples.notices.contracts import PUBLISH, SEARCH, Notice, Published
+from examples.notices.contracts import PUBLISH, RULES, SEARCH, Notice, Published
+from examples.notices.drafting import DRAFTING
+from examples.notices.mcp_tool import McpTool
 from examples.notices.publishing import PUBLISHING
 
 # 示例用户与权限。
 USERS = {
-    "alice": {"notice.use", "articles.read", "notice.publish"},
+    "alice": {"notice.use", "articles.read", "rules.read", "notice.publish"},
     "bob": {"notice.use", "notice.approve"},
     "ops": {"agentweft.operate"},
 }
@@ -109,6 +113,20 @@ class RecordConnector:
             raise
 
 
+def _rules_service(http: httpx2.AsyncClient) -> Client:
+    """连接提供管理规定的 MCP 服务。
+
+    需要凭据时，由 `http` 携带请求头；需要当前用户的身份时，按 `ctx.principal` 为他换取令牌。
+
+    Args:
+        http: HTTP 客户端，由各次连接共用。
+
+    Returns:
+        MCP 客户端，进入 `async with` 时才连接。
+    """
+    return Client(streamable_http_client(str(http.base_url.join("/mcp")), http_client=http))
+
+
 def build_platform(
     downstream: httpx2.AsyncClient,
     model: ModelClient,
@@ -128,9 +146,10 @@ def build_platform(
         平台装配结果。
     """
     catalog = Catalog("1.0.0")
-    for application in (ASK, PUBLISHING, ASSISTANT):
+    for application in (ASK, PUBLISHING, ASSISTANT, DRAFTING):
         catalog.add(application)
     catalog.tool(SEARCH, HttpTool(downstream, "/articles", method="GET"))
+    catalog.tool(RULES, McpTool(lambda ctx: _rules_service(downstream), "search_rules"))
     catalog.connector(PUBLISH, RecordConnector(downstream, recovery), environment="simulator")
     catalog.model("primary", model, max_concurrency=20)
     known = users or Users(USERS)

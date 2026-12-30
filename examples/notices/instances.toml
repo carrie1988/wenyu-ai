@@ -33,3 +33,12 @@ model = "sim-writer"
 
 [instances.config.actions."notice.publish.v1"]
 environment = "simulator"
+
+[[instances]]
+tenant = "local"
+id = "notice-drafting"
+application = "notice.drafting"
+
+[instances.config.models.writer]
+client = "primary"
+model = "sim-writer"

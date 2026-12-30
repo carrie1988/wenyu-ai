@@ -1,0 +1,54 @@
+# 数据库。数据保存在节点本地磁盘，删除 Pod 不丢数据，删除 PVC 会丢。
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: None
+  selector: {app: postgres}
+  ports: [{port: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 999, runAsGroup: 999, runAsNonRoot: true}
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 # 16-trixie
+          # 各进程的连接上限合计约 145 条，见部署文档第 6 节。
+          args: ["-c", "max_connections=200", "-c", "shared_buffers=512MB"]
+          env:
+            - {name: POSTGRES_USER, value: aw_owner}
+            - {name: POSTGRES_DB, value: agentweft}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: owner}}
+          ports: [{containerPort: 5432}]
+          # 首次初始化时的临时服务只监听套接字，因此用 TCP 判断是否真正就绪。
+          readinessProbe:
+            exec: {command: [pg_isready, -h, 127.0.0.1, -U, aw_owner, -d, agentweft]}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}

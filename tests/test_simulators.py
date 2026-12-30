@@ -125,3 +125,34 @@ def test_model_echoes_question_and_fills_requested_format() -> None:
         assert json.loads(shaped.json()["choices"][0]["message"]["content"]) == {"count": 1}
 
     with_client(scenario)
+
+
+@pytest.mark.parametrize(("host", "status"), [("127.0.0.1", 421), ("0.0.0.0", 200)])  # noqa: S104
+def test_rules_service_accepts_other_hosts_only_when_listening_on_network(
+    host: str, status: int
+) -> None:
+    """默认拒绝以其他主机名访问 MCP 服务；监听全部地址时，集群内的其他组件可以访问。"""
+
+    async def main() -> None:
+        """以集群内的服务名发送一次初始化请求。"""
+        app = create_app(host)
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        }
+        transport = httpx2.ASGITransport(app=app)
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(transport=transport, base_url="http://downstream:8710") as client,
+        ):
+            headers = {"Accept": "application/json, text/event-stream"}
+            response = await client.post("/mcp", json=request, headers=headers)
+        assert response.status_code == status
+
+    asyncio.run(main())

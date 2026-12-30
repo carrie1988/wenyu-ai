@@ -1,0 +1,120 @@
+# 框架的三种常驻进程：同一个镜像，用命令选择角色，各用各的数据库账号。
+# 接口只在集群内开放：示例的用户名就是登录凭据，不能暴露到局域网或公网。
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector: {app: api}
+  ports: [{port: 8720}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true}
+      # 比进程自己的退出等待（接口 20 秒、Worker 30 秒）长 10 秒以上。
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: api
+          image: localhost/agentweft-platform:PLATFORM_TAG
+          args: [api, "examples.notices.platform:platform", --host, 0.0.0.0, --port, "8720"]
+          env:
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: api}}
+            - {name: AGENTWEFT_DSN, value: "host=postgres dbname=agentweft user=svc_api password=$(DB_PASSWORD) connect_timeout=3 tcp_user_timeout=5000 keepalives_idle=10 keepalives_interval=5 keepalives_count=3"}
+            - {name: NOTICES_DOWNSTREAM_URL, value: "http://downstream:8710"}
+            - {name: AGENTWEFT_LOG_LEVEL, value: DEBUG}
+          ports: [{containerPort: 8720}]
+          # 先等流量切到新 Pod 再退出，否则更新瞬间会有连接被拒绝。
+          lifecycle: {preStop: {sleep: {seconds: 5}}}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8720}
+            initialDelaySeconds: 20
+          # 数据库没有应答时 /readyz 最长约 5 秒才返回，默认的 1 秒会误判。
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8720}
+            timeoutSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+# 两个副本：一个退出后，另一个在租约过期后接手它的任务。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true}
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: worker
+          image: localhost/agentweft-platform:PLATFORM_TAG
+          args: [worker, "examples.notices.platform:platform"]
+          env:
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: worker}}
+            - {name: AGENTWEFT_DSN, value: "host=postgres dbname=agentweft user=svc_worker password=$(DB_PASSWORD) connect_timeout=3 tcp_user_timeout=5000 keepalives_idle=10 keepalives_interval=5 keepalives_count=3"}
+            - {name: NOTICES_DOWNSTREAM_URL, value: "http://downstream:8710"}
+            - {name: AGENTWEFT_LOG_LEVEL, value: DEBUG}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: executor
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: executor}
+  template:
+    metadata:
+      labels: {app: executor}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true}
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: executor
+          image: localhost/agentweft-platform:PLATFORM_TAG
+          args: [executor, "examples.notices.platform:platform"]
+          env:
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: executor}}
+            - {name: AGENTWEFT_DSN, value: "host=postgres dbname=agentweft user=svc_executor password=$(DB_PASSWORD) connect_timeout=3 tcp_user_timeout=5000 keepalives_idle=10 keepalives_interval=5 keepalives_count=3"}
+            - {name: NOTICES_DOWNSTREAM_URL, value: "http://downstream:8710"}
+            - {name: AGENTWEFT_LOG_LEVEL, value: DEBUG}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}

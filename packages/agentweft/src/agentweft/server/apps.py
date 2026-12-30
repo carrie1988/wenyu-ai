@@ -172,5 +172,5 @@ async def start_run(
     Returns:
         任务编号，以及是否新建。
     """
-    ticket = await backend.services.admission.accept(user, instance, body.input, key)
+    ticket = await backend.services.admission.accept(user, instance, body.input, request_key=key)
     return {"run_id": str(ticket.run_id), "created": ticket.created}

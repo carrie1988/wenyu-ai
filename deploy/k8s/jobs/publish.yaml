@@ -1,0 +1,19 @@
+# 登记发布版本与应用实例。在更新常驻组件之前执行，此后新任务使用新版本。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: publish
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: publish
+          image: localhost/agentweft-platform:PLATFORM_TAG
+          args: [publish, "examples.notices.platform:platform", examples/notices/instances.toml]
+          env:
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: admin}}
+            - {name: AGENTWEFT_DSN, value: "host=postgres dbname=agentweft user=svc_admin password=$(DB_PASSWORD) connect_timeout=3"}
