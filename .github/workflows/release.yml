@@ -1,0 +1,66 @@
+# 发布到 PyPI：推送标签 v<版本> 时运行。两个包使用同一个版本号，先核对标签与版本，再构建、全新安装，最后上传。
+# 上传使用 PyPI 的可信发布，不保存长期令牌；PyPI 只接受本文件在 pypi 环境中的上传。
+name: 发布
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建并试装
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.9.1
+      - name: 只发布已合入 main 的提交，标签与两个包的版本一致
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          for package in agentweft evaluation; do
+            grep -qx "version = \"${GITHUB_REF_NAME#v}\"" "packages/$package/pyproject.toml"
+          done
+      - run: |
+          uv build --wheel --sdist --out-dir dist packages/agentweft
+          uv build --wheel --sdist --out-dir dist packages/evaluation
+      # 按用户的方式安装：不使用仓库的锁文件与覆盖规则，由 PyPI 上的声明决定版本。
+      - name: 全新安装
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          uv venv --python 3.14 fresh
+          uv pip install --python fresh/bin/python --find-links dist \
+            "agentweft[runtime,coding]==$version" "agentweft-eval==$version"
+          cd /tmp && "$GITHUB_WORKSPACE/fresh/bin/python" -c "import agentweft.adapters.dcode_hosting, agentweft_eval"
+          "$GITHUB_WORKSPACE/fresh/bin/agentweft" --help
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packages
+          path: dist/agentweft*
+          if-no-files-found: error
+
+  publish:
+    name: 上传到 PyPI
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -289,7 +289,8 @@ def test_scores_are_written_to_the_traces(tmp_path: Path) -> None:
 
 def test_evaluation_installs_what_it_imports() -> None:
     """评测包导入框架的运行内核，必须声明对应的依赖，否则单独安装后无法使用。"""
-    assert "agentweft[runtime]" in (metadata.requires("AgentWeft-Eval") or ())
+    required = metadata.requires("AgentWeft-Eval") or ()
+    assert any(item.startswith("agentweft[runtime]") for item in required)
 
 
 def test_freezing_names_criteria_that_cannot_pass(

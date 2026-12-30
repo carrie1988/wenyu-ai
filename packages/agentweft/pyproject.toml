@@ -1,9 +1,13 @@
 # AgentWeft（问语·智纬）：与产品无关的 Agent 应用框架。发行名 AgentWeft，导入名 agentweft。
 [project]
 name = "AgentWeft"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "AgentWeft（问语·智纬）：企业 Agent 应用的契约、可恢复任务与受控写入框架"
 requires-python = ">=3.14"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Zhang Jinhui" }]
 # 契约层只需要 pydantic，业务团队定义接口时不必安装执行引擎。
 dependencies = ["pydantic>=2.14,<3"]
 
@@ -16,9 +20,10 @@ runtime = [
     "langgraph==1.3.6",
     "langgraph-checkpoint-postgres==3.3.0",
     "openai==3.76.1",
-    "opentelemetry-api==1.46.2",
-    "opentelemetry-exporter-otlp-proto-http==1.46.2",
-    "opentelemetry-sdk==1.46.2",
+    # 下限由 dcode 带入的 langgraph-api 决定，它要求低于 1.46；写成固定版本时，从 PyPI 无法同时安装 runtime 与 coding。
+    "opentelemetry-api>=1.42.1,<1.47",
+    "opentelemetry-exporter-otlp-proto-http>=1.42.1,<1.47",
+    "opentelemetry-sdk>=1.42.1,<1.47",
     "psycopg[binary]==3.3.11",
     "psycopg-pool==3.3.4",
     "uvicorn==0.58.0",
@@ -30,6 +35,10 @@ agents = ["deepagents==0.7.56"]
 coding = ["deepagents-code==0.2.30"]
 # 测试夹具。pixeltable-pgserver 自带 PostgreSQL 16 可执行文件，不依赖 Docker。不进入线上镜像。
 testing = ["pixeltable-pgserver==0.7.2", "pytest>=9,<10"]
+
+[project.urls]
+Homepage = "https://github.com/carrie1988/wenyu-ai"
+Issues = "https://github.com/carrie1988/wenyu-ai/issues"
 
 [project.scripts]
 agentweft = "agentweft.__main__:main"
