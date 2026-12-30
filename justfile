@@ -39,6 +39,13 @@ reset:
 psql:
     uv run --locked python -m tools.devstack psql
 
+# 构建镜像并发布到 k3s 调测节点，例如 just deploy root@节点地址，说明见 deploy/README.md
+deploy node:
+    uv lock --check
+    rsync -a --delete --delete-excluded --exclude=__pycache__ \
+        .dockerignore pyproject.toml uv.lock packages simulators examples deploy {{node}}:/opt/agentweft/
+    ssh {{node}} /opt/agentweft/deploy/release.sh
+
 # 自动整理格式与导入顺序
 fix:
     uv run --locked ruff check --fix .

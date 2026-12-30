@@ -1,0 +1,116 @@
+# 用 Docker Compose 部署平台，不需要 Kubernetes。步骤见 docs/10-容器化安装部署方案.md。
+#
+# 每个版本的 Worker 使用单独的项目名启动，升级时新旧版本因此可以并存：
+#   docker compose up -d --wait                                  网关、接口、执行器
+#   docker compose -p agentweft-worker-版本号 up -d worker        一个版本的 Worker
+name: agentweft
+
+x-container: &container
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [agentweft]
+  restart: unless-stopped
+  # Docker 默认不限制日志大小，会写满磁盘。
+  logging: {driver: json-file, options: {max-size: 50m, max-file: "5"}}
+
+x-platform: &platform
+  <<: *container
+  image: ${IMAGE:?在 .env 中设置}
+  # 比进程自己的退出等待（接口 20 秒、Worker 30 秒）长 10 秒以上。
+  stop_grace_period: 45s
+  mem_limit: 1g
+
+x-api: &api
+  <<: *platform
+  command: [api, "${PLATFORM:?在 .env 中设置}", --host, 0.0.0.0, --port, "8720"]
+  env_file: [config/common.env, config/api.env]
+  healthcheck:
+    test: [CMD, python, -c, "import urllib.request as r; r.build_opener(r.ProxyHandler({})).open('http://127.0.0.1:8720/readyz', timeout=10)"]
+    interval: 10s
+    timeout: 15s
+    start_period: 30s
+
+x-command: &command
+  <<: *platform
+  profiles: [command]
+  restart: "no"
+
+services:
+  gateway:
+    <<: *container
+    # 默认是官方镜像 1.29-alpine
+    image: ${NGINX_IMAGE:-nginx@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de}
+    ports: ["${GATEWAY_PORT:-443}:8443"]
+    cap_add: [CHOWN, SETGID, SETUID]
+    tmpfs: [/run, /var/cache/nginx]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./config/tls:/etc/nginx/tls:ro
+    depends_on: [api-a, api-b]
+
+  # 两份接口逐个更新，更新期间服务不中断。
+  api-a: *api
+  api-b: *api
+
+  executor:
+    <<: *platform
+    command: [executor, "${PLATFORM}"]
+    env_file: [config/common.env, config/executor.env]
+
+  worker:
+    <<: *platform
+    profiles: [worker]
+    command: [worker, "${PLATFORM}"]
+    env_file: [config/common.env, config/worker.env]
+    scale: ${WORKER_REPLICAS:-2}
+
+  # 一次性命令：docker compose run --rm 名称
+  migrate:
+    <<: *command
+    command: [migrate]
+    env_file: [config/common.env, config/owner.env]
+  publish:
+    <<: *command
+    command: [publish, "${PLATFORM}", "${INSTANCES:?在 .env 中设置}"]
+    env_file: [config/common.env, config/admin.env]
+  admin:
+    <<: *command
+    command: [health]
+    env_file: [config/common.env, config/admin.env]
+
+  # 没有现成的 PostgreSQL 时使用。只有一个副本，主机损坏时要用备份恢复。
+  postgres:
+    <<: *container
+    profiles: [postgres]
+    # 默认是官方镜像 16-trixie
+    image: ${POSTGRES_IMAGE:-postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084}
+    user: postgres
+    env_file: [config/postgres.env]
+    command:
+      - -cmax_connections=400
+      - -cshared_buffers=1GB
+      - -carchive_mode=on
+      # 没有写满的日志最迟 5 分钟归档一次，这也是主机损坏时最多丢失的数据。
+      - -carchive_timeout=300
+      - -carchive_command=test ! -f /backup/wal/%f && cp %p /backup/wal/%f.part && mv /backup/wal/%f.part /backup/wal/%f
+    shm_size: 256m
+    stop_grace_period: 120s
+    tmpfs: ["/run/postgresql:uid=999,gid=999", /tmp]
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ${BACKUP_DIR:-/srv/agentweft-backup}:/backup
+    healthcheck:
+      # 首次初始化时的临时服务只监听套接字，因此用 TCP 判断是否真正就绪。
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      timeout: 5s
+      start_period: 60s
+
+volumes:
+  # 恢复备份时换成新的卷名，原来的数据保持不动。
+  postgres: {name: "${POSTGRES_VOLUME:-agentweft_postgres}"}
+
+# 各项目共用，安装时用 docker network create agentweft 创建。
+networks:
+  agentweft: {external: true}

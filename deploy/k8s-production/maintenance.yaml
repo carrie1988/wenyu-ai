@@ -1,0 +1,32 @@
+# 每天清理超过保留期限的数据，使用控制面账号。天数是建议值，由业务与合规签收后修改。
+# 写动作、审批与审计不清理。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: prune
+spec:
+  schedule: "30 3 * * *"
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels: {app: command}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext: {runAsUser: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: prune
+              image: "${IMAGE}"
+              command: [sh, -ec]
+              args:
+                - |
+                  python -m agentweft prune checkpoints --days 7
+                  python -m agentweft prune runs --days 90
+                  python -m agentweft prune sessions --days 30
+              envFrom: [{configMapRef: {name: agentweft-common}}, {secretRef: {name: agentweft-admin}}]
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

@@ -1,0 +1,6 @@
+# k3s 服务端配置，安装到 /etc/rancher/k3s/config.yaml。
+write-kubeconfig-mode: "0600"
+# 节点上同时有 Wi-Fi 与 Tailscale 网卡，明确集群网络使用前者。
+flannel-iface: wlan0
+# 不安装入口网关：它会接管全部网卡的 80 与 443 端口，与 Tailscale 冲突。接口只在集群内开放。
+disable: [traefik, servicelb]

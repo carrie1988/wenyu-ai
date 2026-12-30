@@ -1,0 +1,21 @@
+# 迁移数据库，使用所有者账号。部署新版本之前执行，可以重复执行。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-${VERSION}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: {app: command}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: migrate
+          image: "${IMAGE}"
+          args: [migrate]
+          envFrom: [{configMapRef: {name: agentweft-common}}, {secretRef: {name: agentweft-owner}}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

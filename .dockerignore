@@ -1,0 +1,9 @@
+# 只把构建镜像需要的内容发送给构建器，其余一律排除。
+*
+!pyproject.toml
+!uv.lock
+!packages
+!simulators
+!examples
+**/__pycache__
+**/*.pyc

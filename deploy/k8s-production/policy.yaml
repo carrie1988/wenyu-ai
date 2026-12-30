@@ -1,0 +1,85 @@
+# 中断保护与网络策略。地址段是示例，安装前全部改成实际值。网络策略需要集群的网络插件支持。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: api}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: worker}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: executor
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: executor}}
+---
+# 默认禁止全部进出流量，下面逐项放行。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# 全部进程：域名解析、数据库、监控平台。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: common
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to: [{ipBlock: {cidr: 192.0.2.10/32}}] # 数据库
+      ports: [{port: 5432}]
+    - to: [{ipBlock: {cidr: 192.0.2.20/32}}] # 监控平台
+      ports: [{port: 4318}]
+---
+# 接口只接受网关的请求。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-from-gateway
+spec:
+  podSelector: {matchLabels: {app: api}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: gateway}}}]
+      ports: [{port: 8720}]
+---
+# 接口与 Worker：模型服务、只读下游、身份与权限系统。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: read-only-downstream
+spec:
+  podSelector: {matchExpressions: [{key: app, operator: In, values: [api, worker]}]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: 192.0.2.32/28}}]
+      ports: [{port: 443}]
+---
+# 执行器：写接口与权限系统。只有它能访问写接口。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: write-downstream
+spec:
+  podSelector: {matchLabels: {app: executor}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: 192.0.2.48/28}}]
+      ports: [{port: 443}]

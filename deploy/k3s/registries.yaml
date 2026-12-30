@@ -1,0 +1,5 @@
+# 国内镜像加速，安装到 /etc/rancher/k3s/registries.yaml。清单中的外部镜像都固定了官方摘要，
+# 镜像站返回的内容不一致时会被拒绝。
+mirrors:
+  docker.io:
+    endpoint: ["https://docker.m.daocloud.io", "https://docker.1ms.run"]

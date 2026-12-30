@@ -1,0 +1,58 @@
+# 迁移数据库，并为每种角色准备登录账号。在部署新版本之前执行，可以重复执行。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: accounts
+data:
+  accounts.sql: |
+    \set ON_ERROR_STOP on
+    \getenv api API_PASSWORD
+    \getenv worker WORKER_PASSWORD
+    \getenv executor EXECUTOR_PASSWORD
+    \getenv admin ADMIN_PASSWORD
+    SELECT format('CREATE ROLE %I LOGIN IN ROLE %I', 'svc_' || name, 'aw_' || name)
+    FROM unnest(ARRAY['api', 'worker', 'executor', 'admin']) AS name
+    WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'svc_' || name) \gexec
+    ALTER ROLE svc_api PASSWORD :'api';
+    ALTER ROLE svc_worker PASSWORD :'worker';
+    ALTER ROLE svc_executor PASSWORD :'executor';
+    ALTER ROLE svc_admin PASSWORD :'admin';
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      initContainers:
+        - name: migrate
+          image: localhost/agentweft-platform:PLATFORM_TAG
+          args: [migrate]
+          env:
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: owner}}
+            - {name: AGENTWEFT_DSN, value: "host=postgres dbname=agentweft user=aw_owner password=$(DB_PASSWORD) connect_timeout=3"}
+      containers:
+        - name: accounts
+          image: docker.io/library/postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 # 16-trixie
+          command: [psql, -h, postgres, -U, aw_owner, -d, agentweft, -X, -q, -f, /sql/accounts.sql]
+          env:
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: owner}}
+            - name: API_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: api}}
+            - name: WORKER_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: worker}}
+            - name: EXECUTOR_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: executor}}
+            - name: ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: agentweft-db, key: admin}}
+          volumeMounts:
+            - {name: sql, mountPath: /sql}
+      volumes:
+        - name: sql
+          configMap: {name: accounts}

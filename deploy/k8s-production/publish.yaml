@@ -1,0 +1,21 @@
+# 登记发布版本与应用实例，使用控制面账号。此后新任务使用这个版本。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: publish-${VERSION}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: {app: command}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: publish
+          image: "${IMAGE}"
+          args: [publish, "${PLATFORM}", "${INSTANCES}"]
+          envFrom: [{configMapRef: {name: agentweft-common}}, {secretRef: {name: agentweft-admin}}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

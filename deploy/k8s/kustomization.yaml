@@ -1,0 +1,8 @@
+# 常驻组件。迁移与发布是一次性任务，在 jobs/ 中，由 deploy/release.sh 按顺序执行。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agentweft
+resources:
+  - postgres.yaml
+  - downstream.yaml
+  - platform.yaml

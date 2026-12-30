@@ -1,0 +1,32 @@
+# 动作执行器，唯一持有写接口凭据的组件。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: executor
+  labels: {app: executor}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: executor}
+  template:
+    metadata:
+      labels: {app: executor, version: "${VERSION}"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      # 退出前会等已发出的请求有结果，应当比最长的连接器时限再长 10 秒以上。
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: executor}}
+      containers:
+        - name: executor
+          image: "${IMAGE}"
+          args: [executor, "${PLATFORM}"]
+          envFrom: [{configMapRef: {name: agentweft-common}}, {secretRef: {name: agentweft-executor}}]
+          resources:
+            requests: {cpu: 100m, memory: 384Mi}
+            limits: {memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

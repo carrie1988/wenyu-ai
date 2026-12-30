@@ -1,0 +1,21 @@
+# 执行一条管理命令，使用控制面账号。命令来自变量 ADMIN_ARGS，用逗号分隔，例如 disable, 租户, tool, 名称, --by, 操作人, --reason, 原因
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: admin-${VERSION}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: {app: command}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: admin
+          image: "${IMAGE}"
+          args: [${ADMIN_ARGS}]
+          envFrom: [{configMapRef: {name: agentweft-common}}, {secretRef: {name: agentweft-admin}}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

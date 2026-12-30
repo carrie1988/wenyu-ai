@@ -8,7 +8,7 @@
 | 想做编程 Agent 或长时间自主 Agent | [编程 Agent 示例](examples/coding/README.md) |
 | 架构与评审 | [总体架构](docs/01-框架方案设计.md)、[验收目标](docs/02-验收目标.md) |
 | 前端与接入方 | [接口与契约](docs/03-接口与契约设计.md)，或运行后打开 http://127.0.0.1:8720/docs |
-| 运维与安全 | [部署、安全与运维](docs/06-部署安全与运维设计.md)、[可观测性](docs/07-可观测性设计.md) |
+| 运维与安全 | [容器化安装部署](docs/10-容器化安装部署方案.md)、[部署、安全与运维设计](docs/06-部署安全与运维设计.md)、[可观测性](docs/07-可观测性设计.md) |
 | 测试与评测 | [评测体系](docs/08-评测体系设计.md) |
 | 框架研发与评审人 | [合入门禁](docs/09-合入门禁.md) |
 
@@ -66,6 +66,7 @@ $SIM http://sim/_sim/records
 | `just gate` | 合入主分支前的全部检查，约 3 分钟，见[合入门禁](docs/09-合入门禁.md) |
 | `just mutation` | 逐个改坏数据库函数的关键逻辑，确认测试能发现 |
 | `just performance` | 与主分支交替测量，确认没有变慢 |
+| `just deploy 节点` | 构建镜像并发布到 k3s 调测节点，见[部署说明](deploy/README.md) |
 
 运行自己的应用：设置环境变量 `AGENTWEFT_PLATFORM` 与 `AGENTWEFT_INSTANCES` 后执行 `just up`。
 
