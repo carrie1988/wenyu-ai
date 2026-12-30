@@ -61,6 +61,8 @@ class Criterion(Contract):
     margin: float | None = Field(default=None, ge=0)
     # 新版本必须达到的绝对水平：越高越好的内容是下限，越低越好的内容是上限。
     limit: float | None = None
+    # 只计算带有这个标签的用例，例如只对应当作答的题计算检索分数；None 表示全部用例。
+    label: Identifier | None = None
 
     @model_validator(mode="after")
     def _is_complete(self) -> Self:
@@ -157,6 +159,36 @@ class Plan(Contract):
         if self.baseline is None and (needs_baseline or self.control is not None):
             raise ValueError("使用允许差值或对照组时必须有基线")
         return self
+
+    @model_validator(mode="after")
+    def _labels_exist(self) -> Self:
+        """检查判据的标签在数据集中存在。
+
+        Returns:
+            自身。
+
+        Raises:
+            ValueError: 没有任何用例带有该标签，通常是写错了。
+        """
+        unknown = {str(item.label) for item in self.criteria if not self.covered(item)}
+        if unknown:
+            raise ValueError(f"没有用例带有判据使用的标签: {', '.join(sorted(unknown))}")
+        return self
+
+    def covered(self, criterion: Criterion) -> frozenset[str]:
+        """列出一条判据计算的用例。
+
+        Args:
+            criterion: 判据。
+
+        Returns:
+            用例编号。
+        """
+        return frozenset(
+            item.item_id
+            for item in self.dataset.items
+            if criterion.label is None or criterion.label in item.labels
+        )
 
     def _arm_ids(self) -> list[str]:
         """列出组别编号。

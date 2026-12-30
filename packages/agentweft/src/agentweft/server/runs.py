@@ -76,7 +76,7 @@ async def follow_run(
     user: CurrentUser,
     last_event_id: Annotated[int, Header(ge=0)] = 0,
 ) -> AsyncIterator[ServerSentEvent]:
-    """订阅任务事件。断线后带上 `Last-Event-ID` 续读；期间撤销权限会结束订阅。
+    """订阅任务事件。断线后带上 `Last-Event-ID` 续读；期间撤销权限或进程停止会结束订阅。
 
     Args:
         view: 要订阅的任务。
@@ -93,6 +93,8 @@ async def follow_run(
     )
     async with contextlib.aclosing(feed) as events:
         async for event in events:
+            if backend.stopping.is_set():
+                return
             if event is not None:
                 yield ServerSentEvent(event=event.kind, data=event.payload, id=str(event.seq))
                 continue

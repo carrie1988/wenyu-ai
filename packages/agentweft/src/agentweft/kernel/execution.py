@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Iterator
 from typing import cast
 
+from opentelemetry import trace
 from pydantic import BaseModel
 
 from agentweft.contracts import AgentWeftError, ErrorCode, Phase
@@ -28,7 +29,8 @@ async def execute(scope: RunScope, data: BaseModel) -> BaseModel:
         LeaseLostError: 执行权已失效。
         Parked: 流程需要等待。
     """
-    application = scope.caller.instance.application
+    application, span = scope.caller.instance.application, trace.get_current_span()
+    span.set_attributes(scope.caller.content(input=data))
     try:
         async with asyncio.timeout(scope.caller.meter.remaining_s()):
             result: object = await _ungrouped(application.handler(scope, data))
@@ -53,6 +55,7 @@ async def execute(scope: RunScope, data: BaseModel) -> BaseModel:
             f"声明的输出是 {application.output.__name__}"
         )
         raise AgentWeftError(ErrorCode.INTERNAL, message, phase=Phase.RESULT)
+    span.set_attributes(scope.caller.content(output=result))
     # 上面已按声明的输出模型核对过类型。
     return cast(BaseModel, result)
 

@@ -4,14 +4,20 @@ import asyncio
 import json
 import subprocess
 import sys
+from argparse import Namespace
+from dataclasses import replace
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
 from agentweft_eval import Case, Criterion, EvaluationError, Metric, Response, RuleGrader
+from agentweft_eval import __main__ as command_line
 from agentweft_eval.evidence import Evidence
 from agentweft_eval.files import read_model, write_model
+from agentweft_eval.langfuse import publish_scores
 from agentweft_eval.rendering import render
 from agentweft_eval.report import Report, consistency, grade
 from agentweft_eval.runner import run
@@ -27,6 +33,9 @@ from tests.evaluation import (
     wrong,
     wrong_for,
 )
+
+# 没有旧版本时使用的绝对水平判据。
+ALL_CORRECT = Criterion(name="correct", metric=Metric.PASS_RATE, grader_id="correct", limit=0.5)
 
 
 def _target(arm: Any) -> FunctionTarget:
@@ -241,6 +250,60 @@ def test_consistency_between_two_graders(tmp_path: Path) -> None:
         consistency(report, "correct", "missing")
 
 
+def test_scores_are_written_to_the_traces(tmp_path: Path) -> None:
+    """分数写到对应链路上，不含问题与回答；重复写回使用相同的编号与时刻，不会多出一份。"""
+
+    def traced(case: Case) -> Response:
+        """只有前两个用例带有链路编号。"""
+        number = f"{case.item_id:0>32}" if case.item_id in ("q000", "q001") else None
+        return replace(right(case), trace_id=number)
+
+    received: list[dict[str, Any]] = []
+
+    def receive(request: httpx2.Request) -> httpx2.Response:
+        """保存收到的分数。"""
+        assert request.url.path == "/api/public/scores"
+        received.append(json.loads(request.content))
+        return httpx2.Response(200, json={"id": received[-1]["id"]})
+
+    async def send(handler: Any) -> int:
+        """写回一次。"""
+        transport = httpx2.MockTransport(handler)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://langfuse") as client:
+            return await publish_scores(report, client, "staging")
+
+    declared = suite(dataset(tmp_path, 4), traced, None, criteria=(ALL_CORRECT,))
+    report = asyncio.run(evaluate(declared, tmp_path / "evidence"))
+    assert asyncio.run(send(receive)) == 2
+    first = sorted(received, key=lambda body: str(body["traceId"]))
+    assert [body["traceId"][-4:] for body in first] == ["q000", "q001"]
+    assert (first[0]["name"], first[0]["value"]) == ("correct.passed", 1.0)
+    assert (first[0]["dataType"], first[0]["environment"]) == ("BOOLEAN", "staging")
+    assert first[0]["metadata"] == {"evaluation": "demo", "arm": "new", "item": "q000"}
+    asyncio.run(send(receive))
+    assert len({(body["id"], body["timestamp"]) for body in received}) == 2
+
+    with pytest.raises(EvaluationError, match="401"):
+        asyncio.run(send(lambda _: httpx2.Response(401)))
+
+
+def test_evaluation_installs_what_it_imports() -> None:
+    """评测包导入框架的运行内核，必须声明对应的依赖，否则单独安装后无法使用。"""
+    required = metadata.requires("AgentWeft-Eval") or ()
+    assert any(item.startswith("agentweft[runtime]") for item in required)
+
+
+def test_freezing_names_criteria_that_cannot_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """用例太少时，冻结命令指出不可能通过的判据，但不阻止冻结。"""
+    declared = suite(dataset(tmp_path, 30), right, right)
+    monkeypatch.setattr(command_line, "load_suite", lambda _: declared)
+    arguments = Namespace(command="freeze", suite="a:b", directory=tmp_path / "e")
+    assert command_line.execute(arguments) == 0
+    assert "判据 correct 的用例太少" in capsys.readouterr().out
+
+
 def test_command_line_exit_codes(tmp_path: Path) -> None:
     """示例套件从冻结到报告全部通过命令行完成；无法执行时退出码为 3。"""
     name, directory = "examples.notices.evaluation.suite:SUITE", str(tmp_path / "e")
@@ -263,6 +326,8 @@ def test_command_line_exit_codes(tmp_path: Path) -> None:
     code, text = command("report", name, directory)
     assert (code, "notice-ask-model：通过" in text) == (0, True)
     assert command("consistency", directory, "sources", "real-sources")[0] == 0
+    code, text = command("publish", directory)
+    assert (code, "LANGFUSE_HOST" in text) == (3, True)
     assert command("freeze", "examples.notices.platform:USERS", directory)[0] == 3
     # 参数写错或意外异常不能被当成“待验证”（2）或“不通过”（1）。
     assert command("report")[0] == 3

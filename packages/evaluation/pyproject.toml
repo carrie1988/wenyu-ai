@@ -4,16 +4,24 @@ name = "AgentWeft-Eval"
 version = "0.1.0"
 description = "AgentWeft 应用的离线评测：冻结计划、配对执行、判分、给出能否上线的结论"
 requires-python = ">=3.14"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Zhang Jinhui" }]
 dependencies = [
-    "agentweft",
+    "agentweft[runtime]>=0.1.0,<0.2",
     "httpx2==2.18.2",
     "langsmith==0.18.3",
     "numpy>=2.3,<3",
     "openai==3.76.1",
     "openevals==0.2.6",
-    "opentelemetry-sdk==1.46.2",
+    "opentelemetry-sdk>=1.42.1,<1.47",
     "pydantic==2.14.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/carrie1988/wenyu-ai"
+Issues = "https://github.com/carrie1988/wenyu-ai/issues"
 
 [project.scripts]
 agentweft-eval = "agentweft_eval.__main__:main"

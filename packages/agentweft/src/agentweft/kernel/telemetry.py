@@ -1,7 +1,7 @@
 """链路与指标。只依赖 OpenTelemetry 接口，没有配置导出时不产生开销。
 
 导出由 `agentweft.adapters.observability` 配置，使用有界队列在后台发送，后端故障不影响业务。
-这里不记录提示词、业务正文、令牌和异常内容，只记录名称、耗时、用量与错误码。
+默认不记录提示词、业务正文、令牌和异常内容，只记录名称、耗时、用量与错误码。
 """
 
 import asyncio
@@ -15,6 +15,7 @@ from enum import StrEnum
 
 from opentelemetry import context, metrics, propagate, trace
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode
+from pydantic_core import to_json
 
 from agentweft.contracts import AgentWeftError
 from agentweft.kernel.errors import Parked
@@ -37,7 +38,7 @@ class Operation(StrEnum):
     INVOKE = "invoke"
     # 长任务的一次执行。等待之后恢复会产生新的一次。
     RUN = "run"
-    # 流程中的一个节点。
+    # 流程中的一个节点，或业务代码标记的一个阶段。
     NODE = "node"
     # 只读工具调用。
     TOOL = "tool"
@@ -73,6 +74,7 @@ class Telemetry:
         attributes: Attributes | None = None,
         *,
         nested: bool = True,
+        lasted_s: float = 0.0,
     ) -> Iterator[Span]:
         """记录一个操作的链路片段与耗时指标。
 
@@ -81,15 +83,17 @@ class Telemetry:
             name: 操作对象的名称，取值数量必须有限，不得包含编号。
             attributes: 只写入链路的附加内容，可以包含编号。
             nested: 期间产生的片段是否归在它之下。跨越异步生成器的 `yield` 时必须为 False。
+            lasted_s: 操作已经进行了多久，单位秒，用于补记。
 
         Yields:
             当前链路片段，可继续补充属性。
         """
-        started, outcome = time.perf_counter(), "ok"
+        started, outcome = time.perf_counter() - lasted_s, "ok"
         span = self._tracer.start_span(
             f"{operation.value} {name}",
             kind=_KINDS.get(operation, SpanKind.INTERNAL),
             attributes={"agentweft.node": current_node.get(), **(attributes or {})},
+            start_time=time.time_ns() - round(lasted_s * 1e9),
         )
         # 不记录异常内容，其中可能包含业务正文。
         scope = trace.use_span(span, record_exception=False, set_status_on_exception=False)
@@ -126,10 +130,13 @@ class Telemetry:
         finally:
             current_node.reset(token)
 
-    def count_tokens(self, model: str, input_tokens: int | None, output_tokens: int | None) -> None:
-        """累计模型用量。
+    def count_tokens(
+        self, span: Span, model: str, input_tokens: int | None, output_tokens: int | None
+    ) -> None:
+        """累计模型用量，并写入本次调用的链路片段。
 
         Args:
+            span: 本次调用的链路片段。
             model: 模型名。
             input_tokens: 输入令牌；没有报告为 None，不计入。
             output_tokens: 输出令牌；没有报告为 None，不计入。
@@ -137,6 +144,7 @@ class Telemetry:
         for direction, count in (("input", input_tokens), ("output", output_tokens)):
             if count is not None:
                 self._tokens.add(count, {"model": model, "direction": direction})
+                span.set_attribute(f"gen_ai.usage.{direction}_tokens", count)
 
 
 # 不属于进程内部的操作。
@@ -167,6 +175,27 @@ def outcome_of(error: BaseException) -> str:
     if isinstance(error, asyncio.CancelledError):
         return "cancelled"
     return "internal"
+
+
+def as_text(content: object, limit: int) -> str:
+    """把正文转换成链路属性使用的文字。内容再特殊也不报错，否则记录正文会影响业务。
+
+    Args:
+        content: 文字，或任意对象。
+        limit: 最多保留的字符数。
+
+    Returns:
+        文字原样返回，其余转换成 JSON；超长时截断并注明原长度。
+    """
+    if isinstance(content, str):
+        # 不完整的表情等字符无法编码，会让整批链路发送失败。
+        text = content.encode(errors="replace").decode()
+    else:
+        try:
+            text = to_json(content, bytes_mode="base64", serialize_unknown=True).decode()
+        except ValueError:
+            text = f"无法转换的 {type(content).__name__}"
+    return text if len(text) <= limit else f"{text[:limit]}……（共 {len(text)} 个字符）"
 
 
 def current_trace_parent() -> str | None:

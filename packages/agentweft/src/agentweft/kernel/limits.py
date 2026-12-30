@@ -1,6 +1,7 @@
 """下游并发上限与单次执行预算。"""
 
 import asyncio
+import threading
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -88,6 +89,8 @@ class Meter:
         self.unreported_calls = int(used.get("unreported_calls", 0))
         self._wall_before = float(used.get("wall_s", 0.0))
         self._started = time.monotonic()
+        # 业务代码可能在多个线程中上报用量。
+        self._counting = threading.Lock()
 
     def remaining_s(self) -> float:
         """计算剩余时间。
@@ -128,9 +131,10 @@ class Meter:
             input_tokens: 输入令牌；没有报告为 None。
             output_tokens: 输出令牌；没有报告为 None。
         """
-        self.input_tokens += input_tokens or 0
-        self.output_tokens += output_tokens or 0
-        self.unreported_calls += input_tokens is None or output_tokens is None
+        with self._counting:
+            self.input_tokens += input_tokens or 0
+            self.output_tokens += output_tokens or 0
+            self.unreported_calls += input_tokens is None or output_tokens is None
 
     def export(self) -> dict[str, float]:
         """导出累计用量，供下一次执行继续计算。

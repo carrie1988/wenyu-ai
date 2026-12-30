@@ -3,13 +3,14 @@
 import asyncio
 import functools
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
 
 from agentweft.storage.actions import ActionStore
 from agentweft.storage.database import Database
-from tests.kernel import Kernel, sqlstate, together
+from tests.kernel import Kernel, sqlstate, together, wait_until_blocked
 
 # 需要审批的提案参数。
 APPROVAL: dict[str, object] = {"role": "dispatcher", "ttl_s": 3600}
@@ -47,6 +48,25 @@ def test_one_action_per_business_intent(kernel: Kernel) -> None:
     with pytest.raises(psycopg.Error) as error:
         kernel.propose(run, "alarm-1", digest="changed")
     assert sqlstate(error.value) == "AW010"
+
+
+def test_same_intent_waits_for_a_proposal_that_is_not_committed_yet(kernel: Kernel) -> None:
+    """同一业务键的提案还没有提交时，后来的提案等它结束，并得到同一个动作。
+
+    同时提交的测试在核数少的机器上很少出现这种重叠，因此单独固定。
+    """
+    first, second = kernel.running("first"), kernel.running("second")
+    with ThreadPoolExecutor(1) as pool:
+        with kernel.connection("dev_worker") as connection, connection.transaction():
+            row = connection.execute(
+                "SELECT action_id FROM agentweft.propose_action(%s, %s, %s, 'main', 'user', "
+                "'auth', %s, 'simulator', 'alarm-1', '{}', 'd', NULL, NULL)",
+                (kernel.tenant, *first, kernel.operation),
+            ).fetchone()
+            later = pool.submit(kernel.propose, second, "alarm-1", approval=None)
+            wait_until_blocked(kernel)
+        action_id, _, created = later.result()
+    assert row and (action_id, created) == (row[0], False)
 
 
 def test_replay_returns_rejected_action_but_new_run_can_retry(kernel: Kernel) -> None:

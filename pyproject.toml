@@ -104,7 +104,7 @@ enable = ["duplicate-code"]
 min-similarity-lines = 8
 
 [tool.importlinter]
-root_packages = ["agentweft", "agentweft_eval", "downstream_sim"]
+root_packages = ["agentweft", "agentweft_eval", "downstream_sim", "examples"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
@@ -151,3 +151,11 @@ source_modules = [
     "agentweft.server",
 ]
 forbidden_modules = ["agentweft_eval", "downstream_sim", "agentweft.testing"]
+
+[[tool.importlinter.contracts]]
+name = "应用的链路与指标只经过框架，不自行上报"
+type = "forbidden"
+source_modules = ["examples"]
+forbidden_modules = ["opentelemetry", "langfuse", "langsmith", "prometheus_client"]
+# 框架自己会导入 opentelemetry，这里只限制应用直接导入。
+allow_indirect_imports = true

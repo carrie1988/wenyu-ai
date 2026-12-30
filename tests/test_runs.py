@@ -61,6 +61,22 @@ def test_claims_respect_limit_and_never_overlap(kernel: Kernel) -> None:
     assert len(claimed) == len(set(claimed)) == 3
 
 
+def test_limit_counts_a_claim_that_is_not_committed_yet(kernel: Kernel) -> None:
+    """另一个 Worker 的领取还没有提交时，同样不能超过实例并发上限。
+
+    同时领取的测试在核数少的机器上很少出现这种重叠，因此单独固定。
+    """
+    kernel.add_instance("single", max_running=1)
+    for key in ("first", "second"):
+        kernel.accept(key, "single")
+    with kernel.connection("dev_worker") as connection, connection.transaction():
+        claimed = connection.execute(
+            "SELECT run_id FROM agentweft.claim_run('other', %s, '30 s')", ([kernel.release],)
+        ).fetchone()
+        assert claimed
+        assert kernel.claim() is None
+
+
 def test_run_is_only_claimed_by_workers_of_its_release(kernel: Kernel) -> None:
     """任务由受理时的版本执行：实例改指新版本后，新版本的 Worker 领不到旧任务，旧版本仍然可以。"""
     old, _ = kernel.accept("before")

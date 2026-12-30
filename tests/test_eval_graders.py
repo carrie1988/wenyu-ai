@@ -20,9 +20,12 @@ from agentweft_eval import (
     RecordedGrader,
     SetGrader,
     Step,
+    average_precision,
     cites_only,
     judge,
     matches,
+    ndcg,
+    reciprocal_rank,
     trajectory,
 )
 from examples.notices.contracts import PUBLISH, SEARCH
@@ -216,6 +219,69 @@ def test_numeric_scores_pass_at_a_threshold() -> None:
             "score": 0.5,
             "passed": passed,
         }
+
+
+@pytest.mark.parametrize(
+    ("wanted", "found", "gain", "precision"),
+    [
+        (["a", "b"], ["a", "b", "x"], 1.0, 1.0),
+        (["a", "b"], ["x", "a", "b"], 0.6934, 0.5833),
+        (["a"], ["x", "a"], 0.6309, 0.5),
+        (["a"], ["x", "y", "z", "a"], 0.0, 0.0),
+        (["a"], [], 0.0, 0.0),
+        (["a", "b"], ["a", "a", "b"], 1.0, 1.0),
+        (["a", "b", "c", "d"], ["a", "b", "c"], 1.0, 1.0),
+    ],
+)
+def test_ranking_quality(wanted: Any, found: Any, gain: float, precision: float) -> None:
+    """只看前 3 个：靠前的命中分数更高，重复返回不重复计分。"""
+    for measure, expected in ((ndcg, gain), (average_precision, precision)):
+        grader = OpenEvalsGrader("ranking", "1", measure("found.ids", at=3), threshold=0.6)
+        label = {"output": {"found": {"ids": wanted}}}
+        result = scores(grader, Answer(output={"found": {"ids": found}}), label)
+        assert result == {"score": pytest.approx(expected, abs=1e-4), "passed": expected >= 0.6}
+
+
+@pytest.mark.parametrize(
+    ("measure", "expected"),
+    [
+        # (1/log2(2) + 3/log2(4)) ÷ (3/log2(2) + 1/log2(3) + 1/log2(4))
+        (ndcg("ids", at=3), 0.6052),
+        # 只有 3 个应命中的内容时，不截断的平均准确率除以 3。
+        (average_precision("ids"), (1 / 1 + 2 / 3) / 3),
+        (average_precision("ids", at=2), 1 / 2),
+        (reciprocal_rank("ids"), 1.0),
+    ],
+)
+def test_graded_relevance(measure: Any, expected: float) -> None:
+    """标注可以写明每项内容的相关程度，程度越高收益越大；0 表示不相关。"""
+    label = {"output": {"ids": {"a": 1, "b": 2, "c": 1, "x": 0}}}
+    grader = OpenEvalsGrader("ranking", "1", measure)
+    result = scores(grader, Answer(output={"ids": ["a", "x", "b"]}), label)
+    assert result["score"] == pytest.approx(expected, abs=1e-4)
+
+
+def test_reciprocal_rank_only_looks_at_the_first_hit() -> None:
+    """分数是第一个命中位置的倒数，超出范围或没有命中为 0。"""
+    label: dict[str, Any] = {"output": {"ids": ["a", "b"]}}
+    examples: tuple[tuple[Any, int | None, float], ...] = (
+        (["x", "a", "b"], None, 0.5),
+        (["x", "a"], 1, 0),
+        (["x"], None, 0),
+    )
+    for found, at, expected in examples:
+        grader = OpenEvalsGrader("ranking", "1", reciprocal_rank("ids", at=at))
+        assert scores(grader, Answer(output={"ids": found}), label)["score"] == expected
+
+
+def test_ranking_needs_labels_and_a_list() -> None:
+    """标注缺失或为空时无法衡量，指出原因；回答中没有列表按没有返回计算。"""
+    grader = OpenEvalsGrader("ranking", "1", ndcg("ids", at=3))
+    assert scores(grader, Answer(output={"ids": ["a"]})) == {}
+    assert scores(grader, Answer(output={}), {"output": {"ids": ["a"]}})["score"] == 0
+    for label in ('{"ids": []}', "{}", '{"ids": {"a": 0}}', '{"ids": {"a": "high"}}'):
+        with pytest.raises(EvaluationError):
+            scores(grader, Answer(output={"ids": ["a"]}), {"output": json.loads(label)})
 
 
 class JudgeService:

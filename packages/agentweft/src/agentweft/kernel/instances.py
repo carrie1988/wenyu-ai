@@ -62,6 +62,9 @@ class InstanceConfig(BaseModel):
     starts: dict[str, str] = Field(default_factory=dict)
     # 传给应用的参数，按应用声明的参数模型校验。
     settings: dict[str, JsonValue] = Field(default_factory=dict)
+    # 输入输出、提示词与工具结果的正文写入链路时，每项最多保留多少个字符；0 表示不记录。
+    # 开启前，接收链路的平台必须获准保存这些内容。
+    record_content_chars: int = Field(default=0, ge=0)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -78,6 +81,7 @@ class ResolvedInstance:
         approvals: 写动作名到最终审批要求。
         starts: 可启动的长任务应用名到实例编号。
         settings: 已校验的参数；应用没有声明参数时为 None。
+        record_content_chars: 正文写入链路时每项最多保留多少个字符；0 表示不记录。
     """
 
     tenant_id: str
@@ -89,6 +93,7 @@ class ResolvedInstance:
     approvals: Mapping[str, ApprovalPolicy]
     starts: Mapping[str, str]
     settings: BaseModel | None
+    record_content_chars: int
 
 
 def resolve(catalog: Catalog, row: Mapping[str, Any]) -> ResolvedInstance:
@@ -139,6 +144,7 @@ def resolve(catalog: Catalog, row: Mapping[str, Any]) -> ResolvedInstance:
         },
         starts=config.starts,
         settings=settings,
+        record_content_chars=config.record_content_chars,
     )
 
 

@@ -1,7 +1,8 @@
 """接口处理函数共用的依赖：内核对象、当前主体与可见性检查。"""
 
+import threading
 from collections.abc import Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -28,12 +29,14 @@ class Backend:
         services: 内核对象。
         approvals: 审批查询与决定。
         database: 使用接口角色的数据库。
+        stopping: 进程正在停止。由信号处理函数设置，因此不能使用 `asyncio.Event`。
     """
 
     platform: Platform
     services: Services
     approvals: ApprovalStore
     database: Database
+    stopping: threading.Event = field(default_factory=threading.Event)
 
     async def usable_instance(self, principal: Principal, instance_id: str) -> ResolvedInstance:
         """取得当前主体可以使用的应用实例。

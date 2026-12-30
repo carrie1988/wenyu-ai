@@ -3,6 +3,7 @@
 三个独立进程各监听一个 Unix 套接字：返回固定内容的下游、手写的 FastAPI 透传、AgentWeft 透传。
 同一个客户端逐个发送请求，两种实现交替测量，每轮得出各自的 P50、P95、P99，
 再计算“每轮差值”的单侧 95% 上界。验收目标第 2 节要求三个上界都不超过 1 ms。
+AgentWeft 进程同时编码全部链路数据，与线上开启监控时相同，只是编码后不经过网络发送。
 另外核对：下游收到的请求与返回内容两边一致；停掉数据库后短请求仍然成功。
 """
 
@@ -20,6 +21,8 @@ from pathlib import Path
 import httpx2
 import uvicorn
 from fastapi import FastAPI, Request
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from pydantic import BaseModel, ConfigDict
 
 from agentweft.adapters.http import HttpTool
@@ -86,6 +89,15 @@ RELAY = Application(
 )
 
 
+class Encoded(SpanExporter):
+    """完成与线上相同的编码，然后丢弃。"""
+
+    def export(self, spans) -> SpanExportResult:
+        """编码一批片段。"""
+        encode_spans(spans).SerializeToString()
+        return SpanExportResult.SUCCESS
+
+
 def client(socket: str) -> httpx2.AsyncClient:
     """访问一个 Unix 套接字。"""
     transport = httpx2.AsyncHTTPTransport(uds=socket)
@@ -137,7 +149,7 @@ def serve(role: str, sockets: str) -> None:
     elif role == "plain":
         app = handwritten(replay)
     else:
-        configure_export("probe", "1.0.0")
+        configure_export("probe", "1.0.0", spans=Encoded())
         app = create_app(platform(replay), os.environ["AGENTWEFT_DSN"])
     uvicorn.run(app, uds=f"{sockets}/{role}", log_level="warning", access_log=False)
 

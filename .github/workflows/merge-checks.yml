@@ -1,0 +1,53 @@
+# 合入 main 前的自动检查，规则见 docs/09-合入门禁.md。
+# 性能对比不在这里执行：共用机器的耗时波动太大，由提交人在本机执行。
+name: 合入检查
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: 代码检查与测试（Linux）
+            system: ubuntu-26.04
+            commands: check
+          - name: 代码检查与测试（macOS）
+            system: macos-15
+            commands: check
+          - name: 变异检查与并发测试
+            system: ubuntu-26.04
+            commands: mutation race
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.9.1
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: 1.58.0
+      # Ubuntu 默认禁止普通程序创建用户命名空间，bubblewrap 因此不能启动。
+      - name: 安装 Linux 沙箱
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: just setup
+      - run: just ${{ matrix.commands }}

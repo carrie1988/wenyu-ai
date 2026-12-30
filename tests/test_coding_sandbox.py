@@ -1,15 +1,18 @@
 """编程 Agent 的执行环境：进程清理、文件读写与沙箱的实际拦截效果。
 
 拦截测试需要在没有外层沙箱的终端中执行；系统沙箱不可用时跳过，并说明原因。
+自动检查中不允许跳过，否则拦截失效也看不出来。
 """
 
 import asyncio
+import os
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NoReturn
 from uuid import uuid4
 
 import pytest
@@ -62,6 +65,20 @@ def boundary(tmp_path: Path) -> Boundary:
     return Boundary(workspace, private, memory, plugins, hidden, home)
 
 
+def _cannot_run(reason: str) -> NoReturn:
+    """系统沙箱不可用：本机跳过，自动检查中算失败。
+
+    Args:
+        reason: 原因。
+
+    Returns:
+        不会返回。
+    """
+    if os.environ.get("CI"):
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
 def _sandbox(boundary: Boundary) -> WorkspaceSandbox:
     """创建使用系统沙箱的执行环境。只有系统不允许启动沙箱时才跳过，策略本身有问题则失败。
 
@@ -73,9 +90,9 @@ def _sandbox(boundary: Boundary) -> WorkspaceSandbox:
     """
     confine = system_confinement()
     if confine is None:
-        pytest.skip("本机没有可用的系统沙箱")
+        _cannot_run("本机没有可用的系统沙箱")
     if subprocess.run(_PERMISSIVE[sys.platform], capture_output=True, check=False).returncode:
-        pytest.skip("当前终端不能启动任何沙箱，通常因为它本身在沙箱中，请换用系统自带的终端")
+        _cannot_run("当前终端不能启动任何沙箱，通常因为它本身在沙箱中，请换用系统自带的终端")
     probe = confine(boundary, boundary.workspace, ["/bin/echo", "ok"])
     result = subprocess.run(probe, capture_output=True, text=True, check=False)
     assert result.returncode == 0, f"沙箱策略不能使用: {result.stderr}"
